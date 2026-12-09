@@ -10,12 +10,8 @@ use std::path::Path;
 
 /// Official converted Big-LaMa generator checkpoint (`big-lama.safetensors`, ~195 MiB, Apache-2.0).
 /// Pinned by exact byte length and SHA-256.
-pub const BIG_LAMA_FILES: &[FileSpec] = &[FileSpec {
-    name: crate::WEIGHTS_FILE,
-    size: Some(BIG_LAMA_WEIGHTS_SIZE),
-    sha256: Some(BIG_LAMA_SHA256),
-    max: 256 << 20,
-}];
+pub const BIG_LAMA_FILES: &[FileSpec] =
+    &[FileSpec { name: crate::WEIGHTS_FILE, size: Some(BIG_LAMA_WEIGHTS_SIZE), sha256: Some(BIG_LAMA_SHA256), max: 256 << 20 }];
 
 /// Exact size of the pinned `big-lama.safetensors` (~195 MiB).
 pub const BIG_LAMA_WEIGHTS_SIZE: u64 = 204_342_884;

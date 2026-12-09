@@ -1226,11 +1226,16 @@ impl Default for Mask {
 
 impl DevelopSettings {
     /// Calls `f` for every segmentation grid stored in these settings (the `seg` and `detail`
-    /// of Object and Prompt mask shapes).
+    /// of Object and Prompt mask shapes, plus AI removal spot masks).
     pub fn visit_seg_masks(&self, f: &mut impl FnMut(&crate::SegMask)) {
         for mask in &self.masks {
             for component in &mask.components {
                 visit_shape(&component.shape, f);
+            }
+        }
+        for spot in &self.spots {
+            if let Some(seg) = &spot.mask {
+                f(seg);
             }
         }
     }
@@ -1241,6 +1246,11 @@ impl DevelopSettings {
         for mask in &mut self.masks {
             for component in &mut mask.components {
                 visit_shape_mut(&mut component.shape, f);
+            }
+        }
+        for spot in &mut self.spots {
+            if let Some(seg) = &mut spot.mask {
+                f(seg);
             }
         }
     }
@@ -1302,6 +1312,9 @@ pub enum SpotMode {
     Clone,
     /// Content-aware: the spot is rebuilt from patches of its surroundings (no single source).
     Fill,
+    /// Local AI object removal (inpainting, e.g. Big-LaMa): cached scene-linear patch composited non-destructively.
+    #[serde(alias = "ai_remove", alias = "aiRemove")]
+    AiRemove,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1316,11 +1329,15 @@ pub struct Spot {
     pub opacity: f64,
     /// Source offset (normalized) from the target; None = auto (content-aware remove).
     pub source_offset: Option<Point>,
+    /// Optional segmentation mask for AI removal spots created from an AI mask (e.g. SAM 3).
+    /// Omitted while `None`, so existing spots keep identical JSON and settings hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<crate::SegMask>,
 }
 
 impl Default for Spot {
     fn default() -> Self {
-        Self { mode: SpotMode::Remove, points: Vec::new(), size: 0.02, feather: 50.0, opacity: 100.0, source_offset: None }
+        Self { mode: SpotMode::Remove, points: Vec::new(), size: 0.02, feather: 50.0, opacity: 100.0, source_offset: None, mask: None }
     }
 }
 

@@ -114,6 +114,8 @@ pub struct SourceInfo {
     /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), so a
     /// preview looks like the full-size render scaled down (issue #960).
     pub native_long: Option<usize>,
+    /// Precomputed AI removal patches (`SpotMode::AiRemove`), aligned with `DevelopSettings::spots`.
+    pub ai_spots: Option<Arc<spots::AiPatches>>,
 }
 
 impl Default for SourceInfo {
@@ -131,6 +133,7 @@ impl Default for SourceInfo {
             local_tone: None,
             proraw: None,
             native_long: None,
+            ai_spots: None,
         }
     }
 }
@@ -504,6 +507,10 @@ pub struct Plan<'a> {
     /// reduced size, for a windowed render (whose pixels hold a small part of it; see
     /// [`local::frame_context`]).
     pub frame_context: Option<Plane>,
+    /// Precomputed AI removal patches (`SourceInfo::ai_spots`).
+    pub ai_spots: Option<Arc<spots::AiPatches>>,
+    /// Active linear Rec.2020 white-balance matrix (`local::wb_matrix_for`), applied to pre-WB AI patches.
+    pub wb_matrix: Option<[[f32; 3]; 3]>,
 }
 
 /// Long edge of the small render a windowed render estimates the whole frame's airlight from.
@@ -521,9 +528,15 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     visualize::adjust_settings(req.overlay, &mut settings);
     // a window must not choose a spot's source from the pixels it happens to hold: fix them
     // from a fixed-size render of the whole frame first
-    if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
-        let picked: Vec<Option<lightcraft_geom::Point>> =
-            settings.spots.iter().map(|sp| sp.source_offset.or_else(|| spots::pick_source(src, info, &settings, sp, None))).collect();
+    let needs_auto_source = |sp: &lightcraft_develop::Spot| {
+        sp.source_offset.is_none() && !matches!(sp.mode, lightcraft_develop::SpotMode::Fill | lightcraft_develop::SpotMode::AiRemove)
+    };
+    if req.window.is_some() && settings.spots.iter().any(needs_auto_source) {
+        let picked: Vec<Option<lightcraft_geom::Point>> = settings
+            .spots
+            .iter()
+            .map(|sp| if needs_auto_source(sp) { spots::pick_source(src, info, &settings, sp, None) } else { sp.source_offset })
+            .collect();
         for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
             sp.source_offset = o;
         }
@@ -593,6 +606,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         format!("{:?}", s.spots),
         // the process picks how spots heal (Update to Current Process, undo)
         (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)),
+        info.ai_spots.as_ref().map_or(0, |a| a.key),
         format!("{eyes:?}"),
         // defringe runs in this stage
         format!("{:?}", s.optics),
@@ -611,6 +625,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     ));
     let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
+    let wb_matrix = local::wb_matrix_for(info, s);
+    let ai_spots = info.ai_spots.clone();
     Plan {
         settings,
         frame,
@@ -632,6 +648,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         full,
         lr_tone,
         frame_context,
+        ai_spots,
+        wb_matrix,
     }
 }
 
@@ -671,6 +689,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                 lens_subject: None,
                 full: p.full.clone(),
                 frame_context: None,
+                ai_spots: None,
                 ..*p
             };
             local_tone::apply(&mut img, info, &tile);
@@ -701,8 +720,23 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     local_tone::apply(img, info, p);
     local::white_balance(img, info, s);
     optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
-    spots::apply(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s));
+    spots::apply_with(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), p.ai_spots.as_deref(), p.wb_matrix);
     redeye::apply(img, &p.eyes);
+}
+
+/// The pre-WB scene-linear Rec.2020 picture AI object removal reads: `s` resampled uncropped with
+/// orientation, lens corrections, perspective, and DNG local tone applied, without user white
+/// balance so cached patches adapt cleanly to later WB edits.
+pub fn inpaint_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> (Rgb32f, geometry::Frame, f64) {
+    let effective = s.effective();
+    let mut rendition = settings_for(&effective, req).into_owned();
+    rendition.spots.clear();
+    let mut req_uncropped = *req;
+    req_uncropped.apply_crop = false;
+    let plan = plan(src, info, &rendition, &req_uncropped);
+    let mut img = plan.frame.sample(src, plan.w, plan.h);
+    local_tone::apply(&mut img, info, &plan);
+    (img, plan.frame, plan.px_per_long)
 }
 
 /// The picture the AI Defringe model reads ([`lightcraft_denoise::defringe`], docs/ai-defringe.md): `s` rendered for

@@ -91,17 +91,8 @@ fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayout
     }
 }
 
-fn make_pipeline(
-    device: &wgpu::Device,
-    pl: &wgpu::PipelineLayout,
-    label: &str,
-    source: &str,
-    entry_point: &str,
-) -> wgpu::ComputePipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
+fn make_pipeline(device: &wgpu::Device, pl: &wgpu::PipelineLayout, label: &str, source: &str, entry_point: &str) -> wgpu::ComputePipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(pl),
@@ -585,12 +576,7 @@ impl Workspace {
         }
 
         let mk = |label: &str, floats: usize, usage: wgpu::BufferUsages| -> wgpu::Buffer {
-            d.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (floats.max(4) * 4) as u64,
-                usage,
-                mapped_at_creation: false,
-            })
+            d.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (floats.max(4) * 4) as u64, usage, mapped_at_creation: false })
         };
         let rw = wgpu::BufferUsages::STORAGE;
         Ok(Self {
@@ -785,14 +771,7 @@ impl LamaAccelerator {
         Ok(())
     }
 
-    fn dispatch_fft(
-        &self,
-        enc: &mut wgpu::CommandEncoder,
-        pipe: &wgpu::ComputePipeline,
-        p: &FftParams,
-        bufs: BufTriplet<'_>,
-        groups: (u32, u32),
-    ) {
+    fn dispatch_fft(&self, enc: &mut wgpu::CommandEncoder, pipe: &wgpu::ComputePipeline, p: &FftParams, bufs: BufTriplet<'_>, groups: (u32, u32)) {
         let ub = self.uniform(p);
         let bg = self.dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -810,14 +789,7 @@ impl LamaAccelerator {
         pass.dispatch_workgroups(groups.0, groups.1, 1);
     }
 
-    fn dispatch_op(
-        &self,
-        enc: &mut wgpu::CommandEncoder,
-        pipe: &wgpu::ComputePipeline,
-        p: &OpsParams,
-        bufs: BufTriplet<'_>,
-        threads: u32,
-    ) {
+    fn dispatch_op(&self, enc: &mut wgpu::CommandEncoder, pipe: &wgpu::ComputePipeline, p: &OpsParams, bufs: BufTriplet<'_>, threads: u32) {
         let ub = self.uniform(p);
         let bg = self.dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -1095,11 +1067,7 @@ impl LamaAccelerator {
         for chunk in self.blocks.chunks(3) {
             let mut enc = self.dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("lama_ffc") });
             for blk in chunk {
-                let (cur_l, cur_g, nxt_l, nxt_g) = if cur_is_0 {
-                    (&ws.xl0, &ws.xg0, &ws.xl2, &ws.xg2)
-                } else {
-                    (&ws.xl2, &ws.xg2, &ws.xl0, &ws.xg0)
-                };
+                let (cur_l, cur_g, nxt_l, nxt_g) = if cur_is_0 { (&ws.xl0, &ws.xg0, &ws.xl2, &ws.xg2) } else { (&ws.xl2, &ws.xg2, &ws.xl0, &ws.xg0) };
                 self.dispatch_ffc(
                     &mut enc,
                     &blk.conv1,
@@ -1110,16 +1078,7 @@ impl LamaAccelerator {
                     &mut enc,
                     &blk.conv2,
                     ws,
-                    FfcIo {
-                        bh,
-                        bw,
-                        in_l: &ws.xl1,
-                        in_g: &ws.xg1,
-                        out_l: nxt_l,
-                        out_g: nxt_g,
-                        res_l: Some(cur_l),
-                        res_g: Some(cur_g),
-                    },
+                    FfcIo { bh, bw, in_l: &ws.xl1, in_g: &ws.xg1, out_l: nxt_l, out_g: nxt_g, res_l: Some(cur_l), res_g: Some(cur_g) },
                 )?;
                 cur_is_0 = !cur_is_0;
             }

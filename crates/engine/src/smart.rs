@@ -291,6 +291,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         local_tone: f.local_tone.map(Arc::new),
         proraw: f.proraw.map(Arc::new),
         native_long: None,
+        ai_spots: None,
     });
     Ok((img, tone, info))
 }

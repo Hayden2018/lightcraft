@@ -248,10 +248,7 @@ mod tests {
                         freq_e += mult * (re[idx] * re[idx] + im[idx] * im[idx]);
                     }
                 }
-                assert!(
-                    (spatial_e - freq_e).abs() <= spatial_e.max(1.0) * 1e-4,
-                    "Parseval ({c},{h},{w}) ch={ch}: {spatial_e} vs {freq_e}"
-                );
+                assert!((spatial_e - freq_e).abs() <= spatial_e.max(1.0) * 1e-4, "Parseval ({c},{h},{w}) ch={ch}: {spatial_e} vs {freq_e}");
             }
         }
     }

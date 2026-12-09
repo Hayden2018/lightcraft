@@ -39,6 +39,8 @@ mod ctx;
 mod exit;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod faces;
+#[cfg(all(feature = "ai-inpaint", not(target_arch = "wasm32")))]
+pub mod inpaint;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod nn;
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,8 +49,6 @@ mod params;
 mod render;
 #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
 pub mod sam3;
-#[cfg(all(feature = "ai-inpaint", not(target_arch = "wasm32")))]
-pub mod inpaint;
 #[cfg(not(target_arch = "wasm32"))]
 mod vram;
 

@@ -216,6 +216,14 @@ pub fn default_sam3_dir() -> Option<PathBuf> {
     sam3_dir(std::env::var_os("LIGHTCRAFT_SAM3_DIR"), config_dir())
 }
 
+/// Where the AI Remove (Big-LaMa) model is kept: `$LIGHTCRAFT_INPAINT_DIR` if set, else `<config>/models/big-lama`.
+pub fn default_inpaint_dir() -> Option<PathBuf> {
+    std::env::var_os("LIGHTCRAFT_INPAINT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| config_dir().map(|d| d.join("models").join("big-lama")))
+}
+
 /// [`default_sam3_dir`] for a given override and config folder: a non-empty override wins.
 fn sam3_dir(var: Option<std::ffi::OsString>, config: Option<PathBuf>) -> Option<PathBuf> {
     var.filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| config.map(|d| d.join("models").join("sam3")))
@@ -230,6 +238,16 @@ impl Session {
         self.segmenter.mirrors_file = config_dir().map(|d| d.join("models").join("sam3-mirrors.txt"));
         self.segmenter.settings_file = config_dir().map(|d| d.join("models").join("sam3-settings.json"));
         self.segmenter.load_settings();
+        self
+    }
+
+    /// Look for the Big-LaMa AI Remove model in [`default_inpaint_dir`], mirrors in
+    /// `<config>/models/inpaint-mirrors.txt`, and device setting in `<config>/models/inpaint-settings.json`.
+    pub fn with_default_inpaint_model(mut self) -> Self {
+        self.inpainter.dir = default_inpaint_dir();
+        self.inpainter.mirrors_file = config_dir().map(|d| d.join("models").join("inpaint-mirrors.txt"));
+        self.inpainter.settings_file = config_dir().map(|d| d.join("models").join("inpaint-settings.json"));
+        self.inpainter.load_settings();
         self
     }
 

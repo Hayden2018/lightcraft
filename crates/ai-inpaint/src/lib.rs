@@ -160,11 +160,7 @@ pub trait InpaintAccel: Send + Sync {
 pub fn pack_input(rgb_chw: &[f32], mask: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
     let hw = width.checked_mul(height).ok_or_else(|| Error::InvalidInput("dimensions overflow".into()))?;
     if rgb_chw.len() != hw * 3 || mask.len() != hw {
-        return Err(Error::InvalidInput(format!(
-            "buffer size mismatch for {width}x{height}: rgb={}, mask={}",
-            rgb_chw.len(),
-            mask.len()
-        )));
+        return Err(Error::InvalidInput(format!("buffer size mismatch for {width}x{height}: rgb={}, mask={}", rgb_chw.len(), mask.len())));
     }
     let mut input = vec![0.0f32; hw * 4];
     for c in 0..3 {

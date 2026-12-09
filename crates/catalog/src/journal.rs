@@ -69,6 +69,7 @@
 //! | 13 | Lens Blur | `DevelopSettings.lens_blur`, `Mask.adjust.lens_blur` |
 //! | 14 | bursts arranged by hand in Assisted Culling | `Analysis.rank` |
 //! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
+//! | 16 | AI object removal spots | `SpotMode::AiRemove`, `Spot.mask` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -122,7 +123,7 @@ pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -319,11 +320,12 @@ fn record(seq: u64, body: String) -> String {
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
 }
 
-/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin.
+/// A log-only tag for an edit whose snapshot does not yet protect a newer field.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ProtectedOp<T> {
     PinnedDenoise { change: T },
+    AiRemove { change: T },
 }
 
 fn has_denoiser_pin(op: &Op) -> bool {
@@ -334,6 +336,20 @@ fn has_denoiser_pin(op: &Op) -> bool {
         Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
         Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
         Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        _ => false,
+    }
+}
+
+fn has_ai_remove(op: &Op) -> bool {
+    let any_ai =
+        |s: &lightcraft_develop::DevelopSettings| s.spots.iter().any(|sp| sp.mode == lightcraft_develop::SpotMode::AiRemove || sp.mask.is_some());
+    match op {
+        Op::AddPhoto { photo } => photo.settings_holders().any(|s| any_ai(s)),
+        Op::SetDevelop { settings, .. } => any_ai(settings),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| any_ai(&v.settings)),
+        Op::SetHistory { history, .. } => history.iter().any(|h| any_ai(&h.settings)),
+        Op::PushHistory { step, .. } => any_ai(&step.settings),
+        Op::Batch { ops } => ops.iter().any(has_ai_remove),
         _ => false,
     }
 }
@@ -369,7 +385,11 @@ fn decode_line(line: &str) -> Line {
     if crc32fast::hash(body.as_bytes()) != crc {
         return Line::Bad;
     }
-    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(|ProtectedOp::PinnedDenoise { change }| change)) {
+    match serde_json::from_str(body).or_else(|_| {
+        serde_json::from_str(body).map(|p: ProtectedOp<Op>| match p {
+            ProtectedOp::PinnedDenoise { change } | ProtectedOp::AiRemove { change } => change,
+        })
+    }) {
         Ok(op) => Line::Record(seq, op),
         Err(_) => Line::Newer(seq),
     }
@@ -1025,7 +1045,9 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some() && has_denoiser_pin(op) {
+            let line = if self.behind.is_some() && has_ai_remove(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::AiRemove { change: op }).unwrap_or_default())
+            } else if self.behind.is_some() && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
             } else {
                 encode_record(seq, op)

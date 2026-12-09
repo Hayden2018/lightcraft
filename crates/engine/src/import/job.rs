@@ -730,6 +730,7 @@ impl Session {
             preview_cut: None,
             display_fit: None,
             ai_defringe: None,
+            ai_inpaint: None,
             curve_input: None,
             cache_only: None,
         };

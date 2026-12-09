@@ -13,6 +13,8 @@ pub enum AiModel {
     FaceDetector,
     /// SAM 3, behind Object and Describe masks (`segment.model.download`).
     Sam3,
+    /// Big-LaMa, behind local AI Remove (`inpaint.model.download`).
+    BigLama,
 }
 
 /// The kind of an [`EngineError`] (or of an error a frontend raised itself: [`ErrorKind::Other`]).

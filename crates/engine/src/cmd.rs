@@ -24,6 +24,7 @@ mod face_recognize;
 pub mod filters;
 mod focus;
 pub mod geocode;
+mod inpaint;
 pub mod keywords;
 pub mod lens_refresh;
 pub mod library;
@@ -194,6 +195,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(filters::specs());
         v.extend(denoise::specs());
         v.extend(aidefringe::specs());
+        v.extend(inpaint::specs());
         v.extend(face_models::specs());
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());

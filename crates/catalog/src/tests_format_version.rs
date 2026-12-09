@@ -1209,3 +1209,40 @@ fn the_report_says_whether_the_store_keeps_files() {
     let (_, _, r) = Journal::open(Box::new(m)).unwrap();
     assert!(r.kept_files);
 }
+
+/// A v15 library opens cleanly, upgrades to v16, and persists AI Remove spots with optional segmentation grids.
+#[test]
+fn v15_library_upgrades_and_persists_ai_remove_spots() {
+    let (base, log, full) = legacy_parts();
+    let m = MemStore::new();
+    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    m.set(LOG, log.into_bytes());
+    let (mut j, mut c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(c.to_snapshot(), full.to_snapshot());
+    assert_eq!((r.replayed, r.upgraded_from), (1, Some(15)));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+
+    let id = c.photos().next().unwrap().id;
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[1.0; 16]);
+    d.spots.push(lightcraft_develop::Spot {
+        mode: lightcraft_develop::SpotMode::AiRemove,
+        points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+        size: 0.05,
+        feather: 25.0,
+        opacity: 100.0,
+        source_offset: None,
+        mask: Some(seg.clone()),
+    });
+    let op = Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "AI Remove".into(), edited: None };
+    c.apply(op.clone()).unwrap();
+    j.append(&[op]).unwrap();
+    j.snapshot(&c).unwrap();
+    drop(j);
+
+    let (_, reloaded, r2) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(r2.upgraded_from, None);
+    let sp = &reloaded.photo(id).unwrap().develop.spots[0];
+    assert_eq!(sp.mode, lightcraft_develop::SpotMode::AiRemove);
+    assert_eq!(sp.mask.as_ref().and_then(lightcraft_develop::SegMask::logits), seg.logits());
+}

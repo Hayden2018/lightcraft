@@ -48,6 +48,7 @@ harfrust = { version = "0.13", default-features = false, features = ["std"] }
 unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 lightcraft-segment = { workspace = true, optional = true }
+lightcraft-ai-inpaint = { workspace = true, optional = true }
 # capture-time parsing for face recognition; HTTP dates of map tiles (map/http_date.rs)
 chrono = { workspace = true }
 
@@ -66,6 +67,8 @@ winapi-util = { workspace = true }
 [features]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.
 sam = ["dep:lightcraft-segment", "lightcraft-gpu/sam"]
+# AI Remove (Big-LaMa object removal). Off for the web build (which still composites cached patches).
+ai-inpaint = ["dep:lightcraft-ai-inpaint", "lightcraft-gpu/ai-inpaint"]
 denoise = ["dep:lightcraft-denoise", "lightcraft-denoise/runtime", "lightcraft-gpu/denoise"]
 rawnind-model = ["denoise", "lightcraft-denoise/rawnind-model", "lightcraft-denoise-core/rawnind-model"]
 

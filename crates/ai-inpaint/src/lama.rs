@@ -84,14 +84,13 @@ impl SpectralLayer {
         }
         let dev = s.device().clone();
         let s_vec = s.flatten_all()?.to_vec1::<f32>()?;
-        let freq_vec = rfft2_ortho(&s_vec, c, h, w)
-            .ok_or_else(|| Error::InvalidInput(format!("bottleneck size ({h}x{w}) must be powers of two >= 2")))?;
+        let freq_vec =
+            rfft2_ortho(&s_vec, c, h, w).ok_or_else(|| Error::InvalidInput(format!("bottleneck size ({h}x{w}) must be powers of two >= 2")))?;
         let w_half = w / 2 + 1;
         let freq = Tensor::from_vec(freq_vec, (1, c * 2, h, w_half), &dev)?;
         let freq_out = self.fu_conv.forward_1x1(&freq)?.relu()?;
         let freq_out_vec = freq_out.flatten_all()?.to_vec1::<f32>()?;
-        let spat_vec = irfft2_ortho(&freq_out_vec, c, h, w)
-            .ok_or_else(|| Error::InvalidInput(format!("irfft2 failed for ({h}x{w})")))?;
+        let spat_vec = irfft2_ortho(&freq_out_vec, c, h, w).ok_or_else(|| Error::InvalidInput(format!("irfft2 failed for ({h}x{w})")))?;
         let spat = Tensor::from_vec(spat_vec, (1, c, h, w), &dev)?;
         let merged = (s + spat)?;
         self.conv2.forward_1x1_no_bias(&merged)
@@ -201,9 +200,7 @@ impl Generator {
 pub fn validate_input_dims(width: usize, height: usize, len: usize) -> Result<()> {
     let ok_side = |s: usize| s >= 16 && s.is_multiple_of(8) && (s / 8).is_power_of_two();
     if !ok_side(width) || !ok_side(height) {
-        return Err(Error::InvalidInput(format!(
-            "Big-LaMa input size {width}x{height} must have sides in {{16, 32, 64, 128, 256, 512, 1024}}"
-        )));
+        return Err(Error::InvalidInput(format!("Big-LaMa input size {width}x{height} must have sides in {{16, 32, 64, 128, 256, 512, 1024}}")));
     }
     let want = 4usize.checked_mul(width).and_then(|v| v.checked_mul(height)).ok_or_else(|| Error::InvalidInput("input size overflow".into()))?;
     if len != want {

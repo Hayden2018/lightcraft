@@ -5879,6 +5879,7 @@ dependencies = [
  "harfrust 0.13.3",
  "jiff",
  "libc",
+ "lightcraft-ai-inpaint",
  "lightcraft-catalog",
  "lightcraft-codecs",
  "lightcraft-color",
@@ -5969,6 +5970,7 @@ version = "0.22.0"
 dependencies = [
  "bytemuck",
  "candle-core",
+ "lightcraft-ai-inpaint",
  "lightcraft-color",
  "lightcraft-denoise",
  "lightcraft-develop",
