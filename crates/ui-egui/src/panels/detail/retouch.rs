@@ -18,7 +18,7 @@ pub(super) struct SpotBodies {
 
 /// How far from its stroke a spot is drawn (its outline) and can be grabbed, on a photo whose long edge is `long` on screen.
 pub(super) fn grab_radius(s: &lightcraft_develop::Spot, long: f64) -> f32 {
-    feather_band(s.mode == SpotMode::Fill, (s.size * long) as f32, s.feather as f32).1 + OUTLINE_GAP
+    feather_band(matches!(s.mode, SpotMode::Fill | SpotMode::AiRemove), (s.size * long) as f32, s.feather as f32).1 + OUTLINE_GAP
 }
 pub(super) const SPOT_BODIES: &str = "remove-spot-bodies";
 
@@ -37,6 +37,7 @@ pub(crate) fn spot_brush(tool: &str) -> Option<&'static str> {
     match tool {
         "remove" => Some("remove"),
         "fill" => Some("fill"),
+        "airemove" => Some("airemove"),
         "heal" => Some("heal"),
         "clone" => Some("clone"),
         _ => None,
@@ -71,7 +72,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     let mut bodies: Vec<(usize, bool, Vec<Pos2>, f32)> = Vec::new();
     let clip = p.clip_rect();
     for (i, s) in d.spots.iter().enumerate() {
-        let band = feather_band(s.mode == SpotMode::Fill, (s.size * long) as f32, s.feather as f32);
+        let band = feather_band(matches!(s.mode, SpotMode::Fill | SpotMode::AiRemove), (s.size * long) as f32, s.feather as f32);
         let r = grab_radius(s, long);
         let sel = Some(i) == active;
         if !mode.shows(sel, live) {
@@ -79,9 +80,8 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         }
         let p = &pins;
         let target: Vec<Pos2> = s.points.iter().map(|q| map.screen(*q)).collect();
-        let light = if sel { Stroke::new(1.25, Color32::from_white_alpha(230)) } else { Stroke::new(1.0, Color32::from_white_alpha(120)) };
-        if touches(&target, r, clip) && moving != Some(i) {
-            draw_spot(p, &target, band, light, false, sel);
+        if moving != Some(i) {
+            draw_spot_target(p, map, s, &target, band, sel);
         }
         let Some(&tq) = target.first() else { continue };
         if let Some(o) = s.source_offset.filter(|_| sel) {
@@ -107,7 +107,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         return;
     }
     let r = (app.ui.remove_size as f64 * long) as f32;
-    let band = feather_band(app.ui.tool == "fill", r, app.ui.remove_feather);
+    let band = feather_band(matches!(app.ui.tool.as_str(), "fill" | "airemove"), r, app.ui.remove_feather);
     let hit = |q: Pos2| spot_under(&bodies, active, q);
     let hover = resp.hover_pos().and_then(hit);
     // the mouse wheel resizes the spot under the pointer instead of the brush (`brush_wheel`, next frame)
@@ -183,6 +183,30 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             "spot.add",
             json!({"mode": mode, "points": pts, "size": app.ui.remove_size, "feather": app.ui.remove_feather, "opacity": app.ui.remove_opacity}),
         );
+    }
+}
+
+/// Draw a single spot's target outline: a dashed bounding frame for mask-backed AI Remove spots,
+/// or the brush union outline for stroked spots.
+fn draw_spot_target(p: &egui::Painter, map: &CanvasMap, s: &lightcraft_develop::Spot, target: &[Pos2], band: (f32, f32), sel: bool) {
+    let light = if sel { Stroke::new(1.25, Color32::from_white_alpha(230)) } else { Stroke::new(1.0, Color32::from_white_alpha(120)) };
+    let clip = p.clip_rect();
+    let r = band.1 + OUTLINE_GAP;
+    if s.mask.is_some() {
+        if let Some([x0, y0, x1, y1]) = lightcraft_pipeline::spots::spot_norm_bounds(s) {
+            let corners = [
+                map.screen(Point::new(x0, y0)),
+                map.screen(Point::new(x1, y0)),
+                map.screen(Point::new(x1, y1)),
+                map.screen(Point::new(x0, y1)),
+                map.screen(Point::new(x0, y0)),
+            ];
+            if touches(&corners, OUTLINE_GAP, clip) {
+                draw_outline(p, &[corners.to_vec()], light, true);
+            }
+        }
+    } else if touches(target, r, clip) {
+        draw_spot(p, target, band, light, false, sel);
     }
 }
 

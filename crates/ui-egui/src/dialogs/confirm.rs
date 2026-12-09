@@ -53,6 +53,16 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             r
         }
+        Dialog::InpaintModel { .. } => {
+            if app.session.inpainter.installed() {
+                return Ok(serde_json::Value::Null);
+            }
+            let r = app.run("inpaint.model.download", json!({"acknowledged": true}));
+            if r.is_ok() {
+                app.ui.inpaint_downloading = true;
+            }
+            r
+        }
         Dialog::NewAlbum { name, folder, parent, include_selected } => {
             created_in(app, "album.create", json!({"name": name, "folder": folder, "addSelected": !folder && *include_selected, "parent": parent}))
         }

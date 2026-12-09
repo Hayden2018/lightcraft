@@ -388,6 +388,25 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if text_button(ui, "maskInvert", crate::i18n::tr("Invert"), m.invert).clicked() {
                 let _ = app.run("mask.invert", json!({}));
             }
+            if lightcraft_engine::inpaint::Inpainter::AVAILABLE
+                && text_button(ui, "maskRemoveObject", crate::i18n::tr("Remove Object"), false)
+                    .on_hover_text(crate::i18n::tr("Remove the masked region with AI Remove"))
+                    .clicked()
+            {
+                match app.run("spot.aiRemove", json!({"maskId": m.id})) {
+                    Ok(_) => {
+                        app.ui.right = crate::state::RightPanel::Remove;
+                        let msg = if app.session.inpainter.busy() {
+                            crate::i18n::tr("Removing masked object…")
+                        } else {
+                            crate::i18n::tr("Removed masked object")
+                        };
+                        app.toast(ui.ctx(), msg);
+                    }
+                    Err(e) if app.ui.dialog.is_none() => app.toast_error(ui.ctx(), e),
+                    Err(_) => {}
+                }
+            }
             if icon_button(ui, "maskDelete", Icon::Trash, vec2(26.0, 24.0), false, true, "Delete mask").clicked() {
                 delete_mask(app, None);
             }

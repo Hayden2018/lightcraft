@@ -110,6 +110,7 @@ impl LightcraftApp {
         self.tick_preview_builds(ctx);
         self.save_status(ctx);
         self.ai_mask_detail(ctx, now);
+        self.ai_inpaint_tick(ctx);
         self.place_names_outcome(ctx);
         panels::detail::settle_wheel_edit(self, ctx);
         self.slideshow_tick(ctx, now);

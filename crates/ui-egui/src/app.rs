@@ -60,8 +60,9 @@ impl LightcraftApp {
     /// Build the app with default UI, renderer, cache and control state, and move AI segmentation
     /// to a worker so frames apply results instead of waiting.
     pub fn new(mut session: Session, services: Services) -> Self {
-        // AI mask requests run on the model's worker; frames apply their results (never wait)
+        // AI mask & AI Remove requests run on their model workers; frames apply their results (never wait)
         session.segmenter.background = true;
+        session.inpainter.background = true;
         Self {
             session,
             ui: UiState::default(),
@@ -402,6 +403,8 @@ impl LightcraftApp {
                 // no detector yet: offer it (its terms first) instead of only saying so
                 if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
+                } else if lightcraft_engine::inpaint::Inpainter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::BigLama) {
+                    self.offer_inpaint_download();
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
@@ -721,6 +724,35 @@ impl LightcraftApp {
         }
     }
 
+    /// AI Remove: apply finished background inpainting patches, surface errors, and watch model download.
+    fn ai_inpaint_tick(&mut self, ctx: &egui::Context) {
+        let polled = self.session.inpaint_poll();
+        if polled.changed {
+            ctx.request_repaint();
+        }
+        if let Some(e) = polled.messages.into_iter().last() {
+            self.toast_error(ctx, e);
+        }
+        let inp = &self.session.inpainter;
+        if inp.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let download = inp.download_status();
+        if download.running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        if self.ui.inpaint_downloading && !download.running {
+            self.ui.inpaint_downloading = false;
+            let open = matches!(self.ui.dialog, Some(state::Dialog::InpaintModel { .. }));
+            match inpaint_download_ended(&download) {
+                _ if open => {}
+                Some((text, true)) => self.toast_error(ctx, text),
+                Some((text, false)) => self.toast(ctx, text),
+                None => {}
+            }
+        }
+    }
+
     /// An AI mask error: when the model isn't installed, the dialog that offers to download it
     /// (`then`: the AI mask to start afterwards); otherwise a toast. Decided on the error's kind
     /// ([`ErrorKind::ModelMissing`]), not its words.
@@ -728,6 +760,8 @@ impl LightcraftApp {
         let e = e.into();
         if lightcraft_engine::segment::Segmenter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::Sam3) {
             self.offer_sam_download(then);
+        } else if lightcraft_engine::inpaint::Inpainter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::BigLama) {
+            self.offer_inpaint_download();
         } else {
             self.toast_error(ctx, e.message);
         }
@@ -737,6 +771,13 @@ impl LightcraftApp {
     pub fn offer_sam_download(&mut self, then: Option<(&str, &str)>) {
         if self.ui.dialog.is_none() || matches!(self.ui.dialog, Some(state::Dialog::SamModel { .. })) {
             self.ui.dialog = Some(state::Dialog::SamModel { then: then.map(|(k, o)| (k.to_string(), o.to_string())), error: None });
+        }
+    }
+
+    /// Open the dialog offering the Big-LaMa (AI Remove) model download (never downloads by itself).
+    pub fn offer_inpaint_download(&mut self) {
+        if self.ui.dialog.is_none() || matches!(self.ui.dialog, Some(state::Dialog::InpaintModel { .. })) {
+            self.ui.dialog = Some(state::Dialog::InpaintModel { error: None });
         }
     }
 
@@ -911,6 +952,18 @@ pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::Download
         }
         Some(e) => Some((crate::i18n::tr_format!("The SAM 3 download failed: {e}", e = e), true)),
         None if download.finished => Some((crate::i18n::tr("The SAM 3 model is installed: Object and Describe masks are ready.").to_string(), true)),
+        None => None,
+    }
+}
+
+/// What to say when a Big-LaMa (AI Remove) download ended while its dialog was closed.
+pub(crate) fn inpaint_download_ended(download: &lightcraft_engine::inpaint::DownloadStatus) -> Option<(String, bool)> {
+    match &download.error {
+        Some(_) if download.cancelled => {
+            Some((crate::i18n::tr("AI Remove model download stopped: it resumes where it left off next time.").to_string(), false))
+        }
+        Some(e) => Some((crate::i18n::tr_format!("The AI Remove model download failed: {e}", e = e), true)),
+        None if download.finished => Some((crate::i18n::tr("The AI Remove model (Big-LaMa) is installed and ready.").to_string(), false)),
         None => None,
     }
 }

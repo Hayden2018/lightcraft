@@ -13,6 +13,7 @@ fn settle_budget_only_expands_for_llvm_coverage_runs() {
 }
 
 mod activity;
+mod ai_inpaint;
 mod aidefringe;
 mod album_picker;
 mod album_remove;

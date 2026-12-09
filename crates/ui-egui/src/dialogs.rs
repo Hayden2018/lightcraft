@@ -11,6 +11,7 @@ mod confirm;
 mod cull;
 mod export;
 mod frame;
+mod inpaint_model;
 mod keyword_set;
 mod rename;
 mod sam_model;
@@ -27,6 +28,8 @@ use frame::{
     DIALOG_CHROME_GUESS, DIALOG_MIN_BODY, DIALOG_SCREEN_MARGIN, clicked_backdrop, dialog_field, escaped_field, field, fit_lists, just_opened,
     only_shows, return_confirms,
 };
+pub(crate) use inpaint_model::show_inpaint_model_folder;
+use inpaint_model::{inpaint_by_hand, inpaint_model_body};
 use rename::{person_rename_plan, rename_body, rename_keyword_body, rename_person_body};
 pub(crate) use sam_model::show_model_folder;
 use sam_model::{sam_by_hand, sam_model_body};
@@ -885,6 +888,9 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         // (nothing to download from in this build: the dialog explains the manual install)
         Dialog::SamModel { .. } if sam_by_hand(&app.session.segmenter) => "Install the SAM 3 Model",
         Dialog::SamModel { .. } => "Download the SAM 3 Model?",
+        Dialog::InpaintModel { .. } if app.session.inpainter.installed() => "AI Remove Model",
+        Dialog::InpaintModel { .. } if inpaint_by_hand(&app.session.inpainter) => "Install the AI Remove Model",
+        Dialog::InpaintModel { .. } => "Download the AI Remove Model?",
         Dialog::About => "About LightCraft",
         Dialog::Shortcuts => "Keyboard Shortcuts",
         Dialog::ViewOptions => "View Options",
@@ -899,23 +905,34 @@ fn is_informational(dlg: &Dialog) -> bool {
     unusable_model || matches!(dlg, Dialog::LightroomResult { first: None, .. }) || only_shows(dlg)
 }
 
-/// What the SAM 3 download looks like: installed, running, failed, and whether there is nowhere to download from.
+/// What the SAM 3 and AI Remove model downloads look like: installed, running, failed, and
+/// whether there is nowhere to download from.
 struct SamState {
     installed: bool,
     running: bool,
     failed: bool,
     /// no download location in this build: nothing to offer but the manual install
     by_hand: bool,
+    inpaint_installed: bool,
+    inpaint_running: bool,
+    inpaint_failed: bool,
+    inpaint_by_hand: bool,
 }
 
 impl SamState {
     fn of(app: &LightcraftApp) -> Self {
         let sam = &app.session.segmenter;
+        let inp = &app.session.inpainter;
+        let inp_dl = inp.download_status();
         SamState {
             installed: sam.installed(),
             running: sam.download_status().running,
             failed: sam.download_status().error.is_some(),
             by_hand: sam_by_hand(sam),
+            inpaint_installed: inp.installed(),
+            inpaint_running: inp_dl.running,
+            inpaint_failed: inp_dl.error.is_some(),
+            inpaint_by_hand: inpaint_by_hand(inp),
         }
     }
 }
@@ -924,7 +941,8 @@ impl SamState {
 fn cancel_label(dlg: &Dialog, sam: &SamState) -> &'static str {
     match dlg {
         Dialog::SamModel { .. } if sam.running || sam.installed || sam.by_hand => "Close",
-        Dialog::SamModel { .. } | Dialog::LensDatabase { .. } => "Not Now",
+        Dialog::InpaintModel { .. } if sam.inpaint_running || sam.inpaint_installed || sam.inpaint_by_hand => "Close",
+        Dialog::SamModel { .. } | Dialog::InpaintModel { .. } | Dialog::LensDatabase { .. } => "Not Now",
         Dialog::LightroomResult { .. } => "Close",
         _ => "Cancel",
     }
@@ -936,6 +954,7 @@ fn ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool, sam: &SamSta
         Dialog::Import { opts } => import_ok_label(opts),
         Dialog::Export { .. } => photos_ok_label("Export", app.session.selection.ids.len().max(1)),
         Dialog::SamModel { .. } => sam_ok_label(dlg, sam).to_string(),
+        Dialog::InpaintModel { .. } => inpaint_ok_label(dlg, sam).to_string(),
         _ => fixed_ok_label(app, dlg, informational).to_string(),
     }
 }
@@ -964,8 +983,8 @@ fn import_ok_label(opts: &crate::import::ImportDialog) -> String {
 /// The confirm labels that are one fixed phrase.
 fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'static str {
     match dlg {
-        // worded with a count or by the SAM state: `ok_label` builds them
-        Dialog::Import { .. } | Dialog::Export { .. } | Dialog::SamModel { .. } => "",
+        // worded with a count or by the SAM/AI Remove state: `ok_label` builds them
+        Dialog::Import { .. } | Dialog::Export { .. } | Dialog::SamModel { .. } | Dialog::InpaintModel { .. } => "",
         Dialog::LightroomResult { first: Some(_), .. } => "Show in Library",
         Dialog::ContactSheet { .. } => "Choose PDF…",
         Dialog::SlideshowExport { .. } => "Export…",
@@ -1033,6 +1052,15 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
     }
 }
 
+/// The label of the AI Remove model dialog's confirm button.
+fn inpaint_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
+    match dlg {
+        Dialog::InpaintModel { .. } if sam.inpaint_installed || sam.inpaint_running || sam.inpaint_by_hand => "",
+        Dialog::InpaintModel { error } if error.is_some() || sam.inpaint_failed => "Try Again",
+        _ => "Download",
+    }
+}
+
 /// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
 /// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed.
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
@@ -1092,9 +1120,9 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         {
             app.toast(ctx, e)
         }
-        // the SAM 3 dialog stays open to show the download (or why it can't start)
-        Err(e) if matches!(dlg, Dialog::SamModel { .. }) => {
-            if let Dialog::SamModel { error, .. } = dlg {
+        // the SAM 3 and AI Remove model dialogs stay open to show the download (or why it can't start)
+        Err(e) if matches!(dlg, Dialog::SamModel { .. } | Dialog::InpaintModel { .. }) => {
+            if let Dialog::SamModel { error, .. } | Dialog::InpaintModel { error } = dlg {
                 *error = Some(e);
             }
         }
@@ -1134,7 +1162,7 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             app.toast(ctx, e);
         }
         Ok(_) if keeps_open(app, dlg) => {
-            if let Dialog::SamModel { error, .. } = dlg {
+            if let Dialog::SamModel { error, .. } | Dialog::InpaintModel { error } = dlg {
                 *error = None;
             }
         }
@@ -1160,10 +1188,11 @@ fn prompt_verb(command: &str) -> &'static str {
     }
 }
 
-/// Whether a dialog stays open after its action succeeded (the SAM 3 dialog while the model
-/// downloads).
+/// Whether a dialog stays open after its action succeeded (the SAM 3 or AI Remove model dialog
+/// while the model downloads).
 pub fn keeps_open(app: &LightcraftApp, dlg: &Dialog) -> bool {
-    matches!(dlg, Dialog::SamModel { .. }) && !app.session.segmenter.installed()
+    (matches!(dlg, Dialog::SamModel { .. }) && !app.session.segmenter.installed())
+        || (matches!(dlg, Dialog::InpaintModel { .. }) && !app.session.inpainter.installed())
 }
 
 /// The body of the AutoStack dialog.
@@ -2312,6 +2341,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         // scrolls: its tab bar stays put and its pages scroll by themselves)
         Dialog::Settings { tab } => crate::panels::settings::window(app, ui, tab, body_max),
         Dialog::SamModel { error, .. } => sam_model_body(app, ui, error.as_deref()),
+        Dialog::InpaintModel { error } => inpaint_model_body(app, ui, error.as_deref()),
         Dialog::KeywordTag { .. } => keyword_tag_body(app, ui, t, confirm, dlg),
         // Edit Keyword Set owns its framework dialog above, not this legacy body dispatcher.
         Dialog::KeywordSet { .. } => {}

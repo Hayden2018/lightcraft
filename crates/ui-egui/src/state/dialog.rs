@@ -286,6 +286,13 @@ pub enum Dialog {
         #[serde(default)]
         error: Option<String>,
     },
+    /// AI Remove needs the Big-LaMa model (~195 MB, Apache-2.0): offer to download, install from
+    /// file, or manage it.
+    InpaintModel {
+        /// Why the download couldn't start (shown in the dialog).
+        #[serde(default)]
+        error: Option<String>,
+    },
     /// The first launch offers the lens database (`crate::lens_db`): its size, Download or Not Now. `dir`: where it
     /// goes; `mirrors`: where it comes from.
     LensDatabase {

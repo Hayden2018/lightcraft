@@ -98,7 +98,7 @@ mod clock;
 mod services;
 
 #[cfg(test)]
-use app::{import_tick_allowed, sam_download_ended, shot_ready};
+use app::{import_tick_allowed, inpaint_download_ended, sam_download_ended, shot_ready};
 pub(crate) use caches::key_of;
 use caches::{AlbumCounts, AlbumRecount};
 pub use caches::{FilterValues, LibraryCounts, RulesView};

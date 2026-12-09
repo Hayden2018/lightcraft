@@ -66,6 +66,8 @@ pub struct Services {
     pub pick_denoise_model: Option<PickFiles>,
     /// Open dialog for a face model (`.onnx`; Settings ▸ Faces ▸ Add a model file…).
     pub pick_model_file: Option<PickFiles>,
+    /// Open dialog for a Big-LaMa weights file (`.safetensors`; AI Remove model dialog).
+    pub pick_inpaint_model: Option<PickFiles>,
     /// Open dialog for preset files (`.lcpreset`, `.xmp`, `.lrtemplate`, `.zip`, `.dng`, Luminar `.lmp` / `.mplumpack`).
     pub pick_preset_files: Option<PickFiles>,
     /// Open dialog for a GPS track log (`.gpx`; Photo ▸ Metadata ▸ Auto-Tag from Tracklog…).
