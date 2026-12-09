@@ -1,0 +1,14 @@
+LightCraft AI Inpainting (lightcraft-ai-inpaint)
+Copyright 2026 LightCraft contributors
+
+This crate implements the FFCResNetGenerator architecture of LaMa
+(Resolution-robust Large Mask Inpainting with Fourier Convolutions,
+Roman Suvorov et al., Samsung AI Center Moscow, WACV 2022), originally
+released under the Apache License, Version 2.0
+(https://github.com/advimman/lama).
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0

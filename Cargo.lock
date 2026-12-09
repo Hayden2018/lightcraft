@@ -5719,6 +5719,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-ai-inpaint"
+version = "0.22.0"
+dependencies = [
+ "candle-core",
+ "candle-nn",
+ "lightcraft-fetch",
+ "lightcraft-testkit",
+ "log",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lightcraft-catalog"
 version = "0.22.0"
 dependencies = [
