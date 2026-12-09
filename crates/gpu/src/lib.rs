@@ -47,6 +47,8 @@ mod params;
 mod render;
 #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
 pub mod sam3;
+#[cfg(all(feature = "ai-inpaint", not(target_arch = "wasm32")))]
+pub mod inpaint;
 #[cfg(not(target_arch = "wasm32"))]
 mod vram;
 
