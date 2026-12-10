@@ -292,23 +292,86 @@ fn touches_cover(cover: &[bool], w: usize, h: usize, x: usize, y: usize) -> bool
     (x > 0 && cover[i - 1]) || (x + 1 < w && cover[i + 1]) || (y > 0 && cover[i - w]) || (y + 1 < h && cover[i + w])
 }
 
+const MEMBRANE_MAX_SIDE: usize = 128;
+
 fn solve_membrane(cover: &[bool], edge: &[Vec<f32>; 3], w: usize, h: usize, sub: &SubBox) -> Vec<f32> {
-    let mut field = vec![0.0f32; sub.w * sub.h * 3];
-    let mut unknown = vec![true; sub.w * sub.h];
+    if sub.w <= MEMBRANE_MAX_SIDE && sub.h <= MEMBRANE_MAX_SIDE {
+        let mut field = vec![0.0f32; sub.w * sub.h * 3];
+        let mut unknown = vec![true; sub.w * sub.h];
+        for yy in 0..sub.h {
+            for xx in 0..sub.w {
+                let (x, y) = (sub.x + xx, sub.y + yy);
+                if cover[y * w + x] || !touches_cover(cover, w, h, x, y) {
+                    continue;
+                }
+                let j = yy * sub.w + xx;
+                unknown[j] = false;
+                for (c, e) in edge.iter().enumerate() {
+                    field[j * 3 + c] = e[y * w + x];
+                }
+            }
+        }
+        return lightcraft_inpaint::membrane_fill(sub.w, sub.h, 3, &field, &unknown);
+    }
+
+    // Harmonic membranes are smooth inside the hole: solve on a bounded <=128 px grid (fast and
+    // fully converged) and bilinearly upsample back to (sub.w, sub.h).
+    let scale = MEMBRANE_MAX_SIDE as f64 / sub.w.max(sub.h) as f64;
+    let mw = ((sub.w as f64 * scale).round() as usize).clamp(4, MEMBRANE_MAX_SIDE);
+    let mh = ((sub.h as f64 * scale).round() as usize).clamp(4, MEMBRANE_MAX_SIDE);
+    let mut sum = vec![[0.0f32; 3]; mw * mh];
+    let mut cnt = vec![0u32; mw * mh];
     for yy in 0..sub.h {
+        let my = ((yy * mh) / sub.h).min(mh - 1);
         for xx in 0..sub.w {
             let (x, y) = (sub.x + xx, sub.y + yy);
             if cover[y * w + x] || !touches_cover(cover, w, h, x, y) {
                 continue;
             }
-            let j = yy * sub.w + xx;
-            unknown[j] = false;
+            let mx = ((xx * mw) / sub.w).min(mw - 1);
+            let idx = my * mw + mx;
+            cnt[idx] += 1;
             for (c, e) in edge.iter().enumerate() {
-                field[j * 3 + c] = e[y * w + x];
+                sum[idx][c] += e[y * w + x];
             }
         }
     }
-    lightcraft_inpaint::membrane_fill(sub.w, sub.h, 3, &field, &unknown)
+    let mut field = vec![0.0f32; mw * mh * 3];
+    let mut unknown = vec![true; mw * mh];
+    for i in 0..mw * mh {
+        if cnt[i] > 0 {
+            unknown[i] = false;
+            let inv = 1.0 / cnt[i] as f32;
+            for c in 0..3 {
+                field[i * 3 + c] = sum[i][c] * inv;
+            }
+        }
+    }
+    let coarse = lightcraft_inpaint::membrane_fill(mw, mh, 3, &field, &unknown);
+    let mut out = vec![0.0f32; sub.w * sub.h * 3];
+    for yy in 0..sub.h {
+        let v = ((yy as f64 + 0.5) / sub.h as f64) * mh as f64 - 0.5;
+        let y0 = v.floor().clamp(0.0, (mh - 1) as f64) as usize;
+        let y1 = (y0 + 1).min(mh - 1);
+        let fy = (v - y0 as f64).clamp(0.0, 1.0) as f32;
+        for xx in 0..sub.w {
+            let u = ((xx as f64 + 0.5) / sub.w as f64) * mw as f64 - 0.5;
+            let x0 = u.floor().clamp(0.0, (mw - 1) as f64) as usize;
+            let x1 = (x0 + 1).min(mw - 1);
+            let fx = (u - x0 as f64).clamp(0.0, 1.0) as f32;
+            let dst = (yy * sub.w + xx) * 3;
+            for c in 0..3 {
+                let p00 = coarse[(y0 * mw + x0) * 3 + c];
+                let p10 = coarse[(y0 * mw + x1) * 3 + c];
+                let p01 = coarse[(y1 * mw + x0) * 3 + c];
+                let p11 = coarse[(y1 * mw + x1) * 3 + c];
+                let top = p00 + (p10 - p00) * fx;
+                let bot = p01 + (p11 - p01) * fx;
+                out[dst + c] = top + (bot - top) * fy;
+            }
+        }
+    }
+    out
 }
 
 fn missing_grain_sigma(orig: &Rgb32f, pinned: &[[f32; 3]], cover: &[bool], sub: &SubBox) -> Option<f32> {
@@ -412,6 +475,14 @@ pub fn spot_norm_bounds(spot: &Spot) -> Option<[f64; 4]> {
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
 }
 
+/// Inner (100% replaced) and outer (feathers to 0%) pixel radii of a brushed AI Remove spot,
+/// matching the Remove tool's outside-feather cursor (`retouch.rs::feather_band(true, r, feather)`).
+fn ai_brush_radii(spot: &Spot, ppl: f64) -> (f32, f32) {
+    let r = super::radius_px(spot.size, ppl) as f32;
+    let f = (spot.feather / 100.0).clamp(0.0, 1.0) as f32;
+    (r, r * (1.0 + 0.3 * f))
+}
+
 /// Output-pixel bounding box `[x0, y0, x1, y1)` of an AI Remove spot (brush or `SegMask`).
 pub fn ai_spot_box(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Option<[usize; 4]> {
     if spot.mask.is_some() {
@@ -433,15 +504,80 @@ pub fn ai_spot_box(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> 
             x1 = x1.max(c.x);
             y1 = y1.max(c.y);
         }
-        let pad = 4.0;
+        // Account for 1-cell SAM 3 grid dilation + soft outer feathering
+        let cell_px = spot
+            .mask
+            .as_ref()
+            .and_then(|seg| {
+                let b = seg.bounds()?;
+                let s = f64::from(seg.side.max(1));
+                let dx = (b[2] - b[0]) / s * w as f64;
+                let dy = (b[3] - b[1]) / s * h as f64;
+                Some(dx.max(dy) * 2.0)
+            })
+            .unwrap_or(0.0);
+        let pad = (ppl / 128.0).clamp(6.0, 32.0).max(cell_px + 4.0);
         let bx0 = (x0 - pad).floor().max(0.0) as usize;
         let by0 = (y0 - pad).floor().max(0.0) as usize;
         let bx1 = ((x1 + pad).ceil().max(0.0) as usize).min(w);
         let by1 = ((y1 + pad).ceil().max(0.0) as usize).min(h);
         return (bx1 > bx0 && by1 > by0).then_some([bx0, by0, bx1, by1]);
     }
-    let l = super::layout(spot, frame, w, h, ppl)?;
-    Some([l.bx, l.by, l.bx + l.bw, l.by + l.bh])
+    if spot.points.is_empty() {
+        return None;
+    }
+    let to_out = frame.norm_to_out(w, h);
+    let (_, outer) = ai_brush_radii(spot, ppl);
+    let pad = outer as f64 + 4.0;
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for p in &spot.points {
+        let q = to_out.apply(*p);
+        x0 = x0.min(q.x - pad);
+        y0 = y0.min(q.y - pad);
+        x1 = x1.max(q.x + pad);
+        y1 = y1.max(q.y + pad);
+    }
+    let bx0 = x0.floor().max(0.0) as usize;
+    let by0 = y0.floor().max(0.0) as usize;
+    let bx1 = (x1.ceil().max(0.0) as usize).min(w);
+    let by1 = (y1.ceil().max(0.0) as usize).min(h);
+    (bx1 > bx0 && by1 > by0).then_some([bx0, by0, bx1, by1])
+}
+
+/// Expand `SegMask` logits outward by 1 grid cell (3×3 max filter) so coarse 256×256 SAM 3
+/// quantization halos at object boundaries are fully covered in both inference and compositing.
+fn dilate_seg_logits(logits: &[f32], side: usize) -> Vec<f32> {
+    if side == 0 || logits.len() < side * side {
+        return logits.to_vec();
+    }
+    let mut tmp = vec![f32::NEG_INFINITY; side * side];
+    for y in 0..side {
+        let row = y * side;
+        for x in 0..side {
+            let mut m = logits[row + x];
+            if x > 0 {
+                m = m.max(logits[row + x - 1]);
+            }
+            if x + 1 < side {
+                m = m.max(logits[row + x + 1]);
+            }
+            tmp[row + x] = m;
+        }
+    }
+    let mut out = vec![f32::NEG_INFINITY; side * side];
+    for y in 0..side {
+        for x in 0..side {
+            let mut m = tmp[y * side + x];
+            if y > 0 {
+                m = m.max(tmp[(y - 1) * side + x]);
+            }
+            if y + 1 < side {
+                m = m.max(tmp[(y + 1) * side + x]);
+            }
+            out[y * side + x] = m;
+        }
+    }
+    out
 }
 
 /// Evaluate `SegMask` probability `[0, 1]` at normalized point `(nx, ny)` via bilinear logit sampling.
@@ -477,7 +613,8 @@ pub fn rasterize_spot_mask(spot: &Spot, frame: &Frame, full_w: usize, full_h: us
     }
     if let Some(seg) = &spot.mask {
         let Some(bounds) = seg.bounds() else { return out };
-        let Some(logits) = seg.logits() else { return out };
+        let Some(raw_logits) = seg.logits() else { return out };
+        let logits = dilate_seg_logits(&raw_logits, seg.side as usize);
         let to_norm = frame.out_to_norm(full_w, full_h);
         for y in 0..ch {
             for x in 0..cw {
@@ -488,7 +625,7 @@ pub fn rasterize_spot_mask(spot: &Spot, frame: &Frame, full_w: usize, full_h: us
         return out;
     }
     let to_out = frame.norm_to_out(full_w, full_h);
-    let r = super::radius_px(spot.size, ppl) as f32;
+    let (_, outer) = ai_brush_radii(spot, ppl);
     let pts: Vec<(f32, f32)> = spot
         .points
         .iter()
@@ -504,7 +641,7 @@ pub fn rasterize_spot_mask(spot: &Spot, frame: &Frame, full_w: usize, full_h: us
         for x in 0..cw {
             let (px, py) = ((crop_box[0] + x) as f32 + 0.5, (crop_box[1] + y) as f32 + 0.5);
             let d = super::distance(&pts, px, py);
-            if d <= r {
+            if d <= outer {
                 out[y * cw + x] = 1.0;
             }
         }
@@ -543,8 +680,9 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
 
     if let Some(seg) = &spot.mask {
         let Some(bounds) = seg.bounds() else { return };
-        let Some(logits) = seg.logits() else { return };
-        // Higher feather softens the sigmoid transition around the mask edge.
+        let Some(raw_logits) = seg.logits() else { return };
+        let logits = dilate_seg_logits(&raw_logits, seg.side as usize);
+        // Higher feather softens the sigmoid transition around the expanded mask edge.
         let sharp = 4.0 - 3.0 * feather;
         for y in y0..y1 {
             for x in x0..x1 {
@@ -565,8 +703,7 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
     }
 
     let to_out = ctx.frame.norm_to_out(ctx.full_w, ctx.full_h);
-    let r = super::radius_px(spot.size, ctx.ppl) as f32;
-    let inner = r * (1.0 - feather * 0.8);
+    let (r, outer) = ai_brush_radii(spot, ctx.ppl);
     let pts: Vec<(f32, f32)> = spot
         .points
         .iter()
@@ -581,7 +718,13 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
     for y in y0..y1 {
         for x in x0..x1 {
             let d = super::distance(&pts, x as f32 + 0.5, y as f32 + 0.5);
-            let a = (1.0 - super::smooth(inner, r, d)) * opacity;
+            let a = if d <= r {
+                opacity
+            } else if outer > r {
+                (1.0 - super::smooth(r, outer, d)) * opacity
+            } else {
+                0.0
+            };
             if a <= 1e-4 {
                 continue;
             }
@@ -675,5 +818,124 @@ mod tests {
         apply_ai_spot(&mut img, &ctx, &spot, &patch);
         let p = img.get(32, 32);
         assert!((p[0] - 0.6).abs() < 0.02 && (p[1] - 0.4).abs() < 0.02 && (p[2] - 0.24).abs() < 0.02, "{p:?}");
+    }
+
+    #[test]
+    fn brush_ai_spot_replaces_fully_inside_radius_and_feathers_outside() {
+        let (w, h) = (128, 128);
+        let sky = [0.1, 0.3, 0.7];
+        let sign = [0.9, 0.8, 0.01];
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(w);
+        let patch = AiPatch { rect: [0.0, 0.0, 1.0, 1.0], width: 16, height: 16, data: vec![sky; 16 * 16] };
+
+        for feather in [50.0, 100.0] {
+            let mut img = Rgb32f::filled(w, h, sign);
+            let spot = Spot {
+                mode: SpotMode::AiRemove,
+                points: vec![Point::new(0.5, 0.5)],
+                size: 0.2, // r = 25.6 px
+                feather,
+                opacity: 100.0,
+                source_offset: None,
+                mask: None,
+            };
+            let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None };
+            apply_ai_spot(&mut img, &ctx, &spot, &patch);
+
+            // Everywhere inside `r` (even near the edge, e.g. d = 23 px) must be 100% replaced.
+            let near_edge = img.get(64 + 23, 64);
+            for c in 0..3 {
+                assert!((near_edge[c] - sky[c]).abs() < 1e-3, "feather={feather} leaked original inside r: {near_edge:?}");
+            }
+            // Mid-feather band (d = 29 px, between r=25.6 and outer=25.6*(1+0.3*f)) must blend strictly between sign and sky.
+            let mid_band = img.get(64 + 28, 64);
+            assert!(mid_band[0] > sky[0] + 0.05 && mid_band[0] < sign[0] - 0.05, "feather={feather} did not feather outside r: {mid_band:?}");
+            // Far outside outer radius must remain untouched.
+            assert_eq!(img.get(64 + 45, 64), sign);
+
+            // Rasterized inference mask must cover out to the outer feather radius so Big-LaMa never sees unmasked object pixels there.
+            let mask = super::rasterize_spot_mask(&spot, &frame, w, h, ppl, [0, 0, w, h]);
+            assert_eq!(mask[64 * w + (64 + 28)], 1.0);
+            assert_eq!(mask[64 * w + (64 + 45)], 0.0);
+        }
+    }
+
+    #[test]
+    fn boundary_pinning_converges_on_large_holes_above_membrane_cap() {
+        let (w, h) = (200, 200);
+        let orig = Rgb32f::filled(w, h, [0.25, 0.30, 0.35]);
+        let filled = Rgb32f::filled(w, h, [0.35, 0.42, 0.49]);
+        let mut mask = vec![0.0f32; w * h];
+        for y in 20..180 {
+            for x in 20..180 {
+                mask[y * w + x] = 1.0;
+            }
+        }
+        let pinned = finish_ai_patch(&orig, &filled, &mask);
+        let center = pinned.get(100, 100);
+        for c in 0..3 {
+            assert!((center[c] - orig.get(0, 0)[c]).abs() < 1e-2, "large hole step not pinned: {center:?}");
+        }
+    }
+
+    #[test]
+    fn inpaint_tap_stays_unflipped_when_crop_flip_is_enabled() {
+        let mut src = Rgb32f::filled(64, 64, [0.1, 0.2, 0.3]);
+        for y in 24..40 {
+            for x in 4..20 {
+                src.set(x, y, [0.9, 0.8, 0.1]);
+            }
+        }
+        let mut ds = DevelopSettings::default();
+        ds.crop.flip_h = true;
+        ds.crop.flip_v = true;
+        let (tap, _, _) = crate::inpaint_tap(&src, &crate::SourceInfo::default(), &ds, &crate::RenderRequest::fit(64, 64));
+        assert!(tap.get(12, 32)[0] > 0.7, "inpaint_tap must stay in canonical unflipped coordinates");
+        assert!(tap.get(52, 32)[0] < 0.3, "marker must not move to the flipped side in inpaint_tap");
+    }
+
+    #[test]
+    fn segmask_ai_spot_dilates_one_cell_to_swallow_tight_edge_halos() {
+        let (w, h) = (256, 256);
+        let sky = [0.1, 0.3, 0.7];
+        let sign = [0.9, 0.8, 0.01];
+        let mut img = Rgb32f::filled(w, h, sky);
+        // Sign covers 98..158 (half a cell wider on every side than the tight 25..39 mask cells)
+        for y in 98..158 {
+            for x in 98..158 {
+                img.set(x, y, sign);
+            }
+        }
+        // Tight 64x64 SegMask (1 grid cell = 4 px): cells 25..39 cover centers 102..154 px
+        let mut logits = vec![-6.0f32; 64 * 64];
+        for gy in 25..39 {
+            for gx in 25..39 {
+                logits[gy * 64 + gx] = 6.0;
+            }
+        }
+        let spot = Spot {
+            mode: SpotMode::AiRemove,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 0.05,
+            feather: 25.0,
+            opacity: 100.0,
+            source_offset: None,
+            mask: Some(SegMask::from_logits(64, &logits)),
+        };
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(w);
+        let patch = AiPatch { rect: [0.0, 0.0, 1.0, 1.0], width: 16, height: 16, data: vec![sky; 16 * 16] };
+        let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None };
+        apply_ai_spot(&mut img, &ctx, &spot, &patch);
+        // Every sign pixel (including the outer ring missed by the un-dilated grid) must be replaced.
+        for y in 98..158 {
+            for x in 98..158 {
+                let px = img.get(x, y);
+                for c in 0..3 {
+                    assert!((px[c] - sky[c]).abs() < 0.02, "tight SegMask left sign halo at ({x}, {y}): {px:?}");
+                }
+            }
+        }
     }
 }

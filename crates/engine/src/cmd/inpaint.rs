@@ -16,11 +16,18 @@ const SPOT_SIZE: (f64, f64) = (0.002, 0.25);
 fn mask_to_seg(s: &Session, id: lightcraft_catalog::PhotoId, mask_id: u32) -> Result<(SegMask, Point)> {
     let d = s.develop_of(id).ok_or_else(|| bad("spot.aiRemove", "no such photo"))?;
     let mask = d.masks.iter().find(|m| m.id == mask_id).ok_or_else(|| bad("spot.aiRemove", "no such mask"))?;
-    // Prefer an existing SAM 3 SegMask directly when the mask has a single Object/Prompt component.
-    if mask.components.len() == 1
+    // Prefer an existing SAM 3 SegMask directly when the mask has a single non-inverted Object/Prompt component.
+    if !mask.invert
+        && mask.components.len() == 1
         && !mask.components[0].invert
         && let Some(seg) = match &mask.components[0].shape {
-            MaskShape::Object { seg, .. } | MaskShape::Prompt { seg, .. } => seg.clone(),
+            MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } => {
+                if detail.len() == 1 {
+                    detail.first().cloned()
+                } else {
+                    seg.clone()
+                }
+            }
             _ => None,
         }
     {

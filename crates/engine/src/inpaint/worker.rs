@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use lightcraft_ai_inpaint::{BigLama, InpaintProvider, InpaintRequest, MAX_SIDE, snapped_size};
 use lightcraft_develop::{DevelopSettings, Spot, SpotMode};
 use lightcraft_pipeline::spots::{
-    AiCompositeCtx, AiPatch, AiPatches, CropTransfer, HealMethod, apply_ai_spot, finish_ai_patch, rasterize_spot_mask, spot_norm_bounds,
+    AiCompositeCtx, AiPatch, AiPatches, CropTransfer, HealMethod, ai_spot_box, apply_ai_spot, finish_ai_patch, rasterize_spot_mask,
 };
 use lightcraft_pipeline::{RenderRequest, SourceInfo};
 use lightcraft_raster::Rgb32f;
@@ -29,6 +29,8 @@ pub const IDLE_UNLOAD: Duration = Duration::from_secs(10 * 60);
 const CONTEXT_SCALE: f64 = 2.8;
 /// Minimum padding margin (px) around small spots.
 const MIN_MARGIN_PX: usize = 64;
+/// Maximum stored patch side (px) for oversized (> 1024 px) crops so 50 MP RAWs stay fast and compact.
+const MAX_PATCH_SIDE: usize = 2048;
 
 /// Backend status reported in `inpaint.model.status` and Settings ▸ Performance.
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -237,7 +239,8 @@ pub fn compute_patch_from_source(
     let decoded = source.load_source()?;
     let src = decoded.image.clone();
     let info = decoded.info_or(info.clone());
-    let req = RenderRequest { apply_crop: false, ..RenderRequest::fit(src.width, src.height) };
+    let long = src.width.max(src.height);
+    let req = RenderRequest { apply_crop: false, ..RenderRequest::fit(long, long) };
     let (mut tap, frame, ppl) = lightcraft_pipeline::inpaint_tap(&src, &info, settings, &req);
 
     // Apply all earlier spots in sequence onto the pre-WB tap so overlapping spots stack cleanly.
@@ -270,17 +273,32 @@ pub fn compute_spot_patch(
     if fw == 0 || fh == 0 {
         return Err("empty photo buffer".into());
     }
-    let nb = spot_norm_bounds(spot).ok_or("AI Remove spot has an empty mask")?;
-    let sx0 = (nb[0] * fw as f64).floor().clamp(0.0, (fw - 1) as f64) as usize;
-    let sy0 = (nb[1] * fh as f64).floor().clamp(0.0, (fh - 1) as f64) as usize;
-    let sx1 = (nb[2] * fw as f64).ceil().clamp((sx0 + 1) as f64, fw as f64) as usize;
-    let sy1 = (nb[3] * fh as f64).ceil().clamp((sy0 + 1) as f64, fh as f64) as usize;
+    let [sx0, sy0, sx1, sy1] = ai_spot_box(spot, frame, fw, fh, ppl).ok_or("AI Remove spot has an empty mask")?;
     let sw = sx1 - sx0;
     let sh = sy1 - sy0;
 
     // Expand by CONTEXT_SCALE (with MIN_MARGIN_PX floor), clamped to frame.
-    let target_w = (((sw as f64) * CONTEXT_SCALE).ceil() as usize).max(sw + 2 * MIN_MARGIN_PX).min(fw);
-    let target_h = (((sh as f64) * CONTEXT_SCALE).ceil() as usize).max(sh + 2 * MIN_MARGIN_PX).min(fh);
+    let mut target_w = (((sw as f64) * CONTEXT_SCALE).ceil() as usize).max(sw + 2 * MIN_MARGIN_PX).min(fw);
+    let mut target_h = (((sh as f64) * CONTEXT_SCALE).ceil() as usize).max(sh + 2 * MIN_MARGIN_PX).min(fh);
+    let (iw, ih) = snapped_size(target_w, target_h, MAX_SIDE);
+    // When running at 1:1 sensor resolution (<= MAX_SIDE), expand the crop directly to the
+    // power-of-two model dimensions using real surrounding photo pixels instead of padding.
+    // When downscaling (> MAX_SIDE), expand the shorter side to match (iw, ih) aspect so Big-LaMa
+    // sees un-stretched geometry. Never reflect-pad interior pixels: mirroring an interior object
+    // into unmasked padding hands Big-LaMa's global Fourier convolutions unmasked copies to rebuild.
+    if target_w <= MAX_SIDE && target_h <= MAX_SIDE {
+        target_w = iw.min(fw);
+        target_h = ih.min(fh);
+    } else {
+        let want_h = ((target_w as f64) * (ih as f64 / iw as f64)).round() as usize;
+        let want_w = ((target_h as f64) * (iw as f64 / ih as f64)).round() as usize;
+        if want_h > target_h {
+            target_h = want_h.min(fh);
+        } else if want_w > target_w {
+            target_w = want_w.min(fw);
+        }
+    }
+
     let cx = (sx0 + sx1) / 2;
     let cy = (sy0 + sy1) / 2;
     let mut cx0 = cx.saturating_sub(target_w / 2);
@@ -298,36 +316,57 @@ pub fn compute_spot_patch(
 
     let crop = extract_crop(tap, cx0, cy0, cw, ch);
     let orig_mask = rasterize_spot_mask(spot, frame, fw, fh, ppl, [cx0, cy0, cx1, cy1]);
-    // Dilate binary mask slightly (2 px) so edge fringes of the object are completely covered.
-    let dilated_mask = dilate_mask(&orig_mask, cw, ch, 2);
+    // Dilate binary mask adaptively so anti-aliased edge fringes and SAM 3 boundary halos are
+    // completely covered before Big-LaMa sees the crop.
+    let dilate_r = if spot.mask.is_some() {
+        ((cw.max(ch) as f64 / 64.0).ceil() as usize).clamp(6, 20)
+    } else {
+        ((cw.max(ch) as f64 / 128.0).ceil() as usize).clamp(4, 12)
+    };
+    let dilated_mask = dilate_mask(&orig_mask, cw, ch, dilate_r);
     let xfer = CropTransfer::measure(&crop, &dilated_mask);
 
-    let (iw, ih) = snapped_size(cw, ch, MAX_SIDE);
-    let filled_crop = if cw <= MAX_SIDE && ch <= MAX_SIDE {
-        // Native 1:1 sensor resolution: reflect-pad crop to (iw, ih), run Big-LaMa, unpad.
-        let padded_img = reflect_pad_rgb(&crop, iw, ih);
-        let padded_mask = zero_pad_mask(&dilated_mask, cw, ch, iw, ih);
-        let rgb_chw = xfer.encode_chw(&padded_img);
-        let out = provider
-            .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &padded_mask, width: iw, height: ih, seed: None })
-            .map_err(|e| e.to_string())?;
+    let pinned = if cw <= MAX_SIDE && ch <= MAX_SIDE {
+        // Native 1:1 sensor resolution: if the whole photo is smaller than (iw, ih), border-clamp
+        // both RGB and mask (only repeats the 1-px outer border, never mirrors interior objects).
+        let (in_img, in_mask) = if cw == iw && ch == ih {
+            (crop.clone(), dilated_mask.clone())
+        } else {
+            (edge_pad_rgb(&crop, iw, ih), edge_pad_mask(&dilated_mask, cw, ch, iw, ih))
+        };
+        let rgb_chw = xfer.encode_chw(&in_img);
+        let out =
+            provider.inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &in_mask, width: iw, height: ih, seed: None }).map_err(|e| e.to_string())?;
         let decoded = xfer.decode_chw(&out.rgb_chw, iw, ih);
-        extract_crop(&decoded, 0, 0, cw, ch)
+        let filled_crop = extract_crop(&decoded, 0, 0, cw, ch);
+        finish_ai_patch(&crop, &filled_crop, &dilated_mask)
     } else {
-        // Oversized crop (> 1024 px): downscale with Lanczos3, run Big-LaMa at (iw, ih), upscale back.
-        let small_img = resize(&crop, iw, ih, Filter::Lanczos3);
-        let small_mask = resample_mask_max(&dilated_mask, cw, ch, iw, ih);
+        // Oversized crop (> 1024 px): downscale with strictly non-negative Bilinear filter (zero
+        // Lanczos negative-lobe ringing across the object boundary) and dilate the downscaled mask
+        // by 3 px so no blurred edge pixels of the removed object leak into unmasked context.
+        let small_img = resize(&crop, iw, ih, Filter::Bilinear);
+        let small_mask = dilate_mask(&resample_mask_max(&dilated_mask, cw, ch, iw, ih), iw, ih, 3);
         let rgb_chw = xfer.encode_chw(&small_img);
         let out = provider
             .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &small_mask, width: iw, height: ih, seed: None })
             .map_err(|e| e.to_string())?;
         let decoded_small = xfer.decode_chw(&out.rgb_chw, iw, ih);
-        resize(&decoded_small, cw, ch, Filter::Mitchell)
+        if cw <= MAX_PATCH_SIDE && ch <= MAX_PATCH_SIDE {
+            let filled_crop = resize(&decoded_small, cw, ch, Filter::Mitchell);
+            finish_ai_patch(&crop, &filled_crop, &dilated_mask)
+        } else {
+            let scale = MAX_PATCH_SIDE as f64 / cw.max(ch) as f64;
+            let pw = ((cw as f64 * scale).round() as usize).clamp(iw, MAX_PATCH_SIDE);
+            let ph = ((ch as f64 * scale).round() as usize).clamp(ih, MAX_PATCH_SIDE);
+            let orig_p = resize(&crop, pw, ph, Filter::Bilinear);
+            let mask_p = resample_mask_max(&dilated_mask, cw, ch, pw, ph);
+            let filled_p = resize(&decoded_small, pw, ph, Filter::Mitchell);
+            finish_ai_patch(&orig_p, &filled_p, &mask_p)
+        }
     };
 
-    let pinned = finish_ai_patch(&crop, &filled_crop, &dilated_mask);
     let rect = [cx0 as f64 / fw as f64, cy0 as f64 / fh as f64, cx1 as f64 / fw as f64, cy1 as f64 / fh as f64];
-    Ok(AiPatch { rect, width: cw, height: ch, data: pinned.data })
+    Ok(AiPatch { rect, width: pinned.width, height: pinned.height, data: pinned.data })
 }
 
 fn extract_crop(img: &Rgb32f, x0: usize, y0: usize, w: usize, h: usize) -> Rgb32f {
@@ -339,34 +378,31 @@ fn extract_crop(img: &Rgb32f, x0: usize, y0: usize, w: usize, h: usize) -> Rgb32
     Rgb32f { width: w, height: h, data }
 }
 
-fn reflect_pad_rgb(src: &Rgb32f, dst_w: usize, dst_h: usize) -> Rgb32f {
-    let (sw, sh) = (src.width, src.height);
-    let reflect = |i: usize, n: usize| -> usize {
-        if i < n {
-            i
-        } else if n <= 1 {
-            0
-        } else {
-            let over = i - n;
-            (n - 1).saturating_sub(over + 1).min(n - 1)
-        }
-    };
+/// Border-clamp RGB padding: repeats only the outermost 1-pixel border, never mirroring interior pixels.
+fn edge_pad_rgb(src: &Rgb32f, dst_w: usize, dst_h: usize) -> Rgb32f {
+    let (sw, sh) = (src.width.max(1), src.height.max(1));
     let mut data = Vec::with_capacity(dst_w * dst_h);
     for y in 0..dst_h {
-        let sy = reflect(y, sh);
+        let sy = y.min(sh - 1);
         for x in 0..dst_w {
-            let sx = reflect(x, sw);
+            let sx = x.min(sw - 1);
             data.push(src.get(sx, sy));
         }
     }
     Rgb32f { width: dst_w, height: dst_h, data }
 }
 
-fn zero_pad_mask(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+/// Border-clamp mask padding matching [`edge_pad_rgb`]: any masked object touching the photo edge
+/// stays masked in the clamped border too.
+fn edge_pad_mask(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+    let (sw_m, sh_m) = (sw.max(1), sh.max(1));
     let mut out = vec![0.0f32; dw * dh];
-    for y in 0..sh.min(dh) {
-        let len = sw.min(dw);
-        out[y * dw..y * dw + len].copy_from_slice(&src[y * sw..y * sw + len]);
+    for y in 0..dh {
+        let sy = y.min(sh_m - 1);
+        for x in 0..dw {
+            let sx = x.min(sw_m - 1);
+            out[y * dw + x] = src[sy * sw + sx];
+        }
     }
     out
 }
@@ -420,4 +456,122 @@ fn resample_mask_max(mask: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_spot_patch, edge_pad_mask, edge_pad_rgb};
+    use lightcraft_ai_inpaint::{InpaintOutput, InpaintProvider, InpaintRequest};
+    use lightcraft_develop::{DevelopSettings, Spot, SpotMode};
+    use lightcraft_geom::Point;
+    use lightcraft_pipeline::geometry::Frame;
+    use lightcraft_raster::Rgb32f;
+
+    struct LeakCheckProvider {
+        sky_srgb: [f32; 3],
+    }
+
+    impl InpaintProvider for LeakCheckProvider {
+        fn id(&self) -> &str {
+            "leak-check"
+        }
+
+        fn supports_variations(&self) -> bool {
+            false
+        }
+
+        fn inpaint(&self, req: &InpaintRequest<'_>) -> lightcraft_ai_inpaint::Result<InpaintOutput> {
+            let hw = req.width * req.height;
+            assert_eq!(req.rgb_chw.len(), 3 * hw);
+            assert_eq!(req.mask.len(), hw);
+            // Every unmasked pixel handed to the model MUST be pure sky — zero sign pixels or
+            // reflected copies or ringing fringes may ever appear where `mask < 0.5`.
+            for i in 0..hw {
+                if req.mask[i] < 0.5 {
+                    let px = [req.rgb_chw[i], req.rgb_chw[hw + i], req.rgb_chw[2 * hw + i]];
+                    for c in 0..3 {
+                        assert!(
+                            (px[c] - self.sky_srgb[c]).abs() < 0.02,
+                            "unmasked pixel ({}, {}) leaked object color {px:?} vs sky {:?} (size {}x{})",
+                            i % req.width,
+                            i / req.width,
+                            self.sky_srgb,
+                            req.width,
+                            req.height,
+                        );
+                    }
+                }
+            }
+            // Return pure sky everywhere.
+            let mut out = vec![0.0f32; 3 * hw];
+            for i in 0..hw {
+                out[i] = self.sky_srgb[0];
+                out[hw + i] = self.sky_srgb[1];
+                out[2 * hw + i] = self.sky_srgb[2];
+            }
+            Ok(InpaintOutput { rgb_chw: out, width: req.width, height: req.height })
+        }
+    }
+
+    #[test]
+    fn edge_pad_never_mirrors_interior_objects_and_preserves_edge_masks() {
+        let sky = [0.1, 0.3, 0.7];
+        let sign = [0.95, 0.85, 0.05];
+        let mut src = Rgb32f::filled(100, 100, sky);
+        for y in 30..70 {
+            for x in 30..70 {
+                src.set(x, y, sign);
+            }
+        }
+        let padded = edge_pad_rgb(&src, 256, 256);
+        for y in 0..256 {
+            for x in 0..256 {
+                if x >= 100 || y >= 100 {
+                    assert_eq!(padded.get(x, y), sky, "interior sign mirrored into padding at ({x}, {y})");
+                }
+            }
+        }
+        let mut m = vec![0.0f32; 100 * 100];
+        for y in 40..60 {
+            m[y * 100 + 99] = 1.0;
+        }
+        let pm = edge_pad_mask(&m, 100, 100, 256, 256);
+        assert_eq!(pm[50 * 256 + 200], 1.0, "edge-touching mask must stay masked in clamped padding");
+        assert_eq!(pm[10 * 256 + 200], 0.0, "unmasked edge must stay unmasked in clamped padding");
+    }
+
+    #[test]
+    fn compute_spot_patch_never_exposes_masked_object_to_model_across_all_crop_sizes() {
+        let sky = [0.073f32, 0.262, 0.694];
+        let sign = [0.88f32, 0.72, 0.01];
+        let sky_xfer = lightcraft_pipeline::spots::CropTransfer::measure(&Rgb32f::filled(8, 8, sky), &[0.0; 64]);
+        let sky_enc = sky_xfer.encode_chw(&Rgb32f::filled(1, 1, sky));
+        let provider = LeakCheckProvider { sky_srgb: [sky_enc[0], sky_enc[1], sky_enc[2]] };
+        let ds = DevelopSettings::default();
+
+        // 1) Standard 1:1 crop (1200x800, sign 80x80 inside brush r=66 px, feather=50)
+        // 2) Small photo needing edge-clamp padding (300x300, sign 50x50 inside r=42 px)
+        // 3) Oversized >1024 crop needing downscaling (2400x1600, sign 440x440 inside r=336 px)
+        for (fw, fh, box_half, size) in [(1200usize, 800usize, 40usize, 0.055), (300, 300, 25, 0.14), (2400, 1600, 220, 0.14)] {
+            let mut img = Rgb32f::filled(fw, fh, sky);
+            for y in (fh / 2 - box_half)..(fh / 2 + box_half) {
+                for x in (fw / 2 - box_half)..(fw / 2 + box_half) {
+                    img.set(x, y, sign);
+                }
+            }
+            let spot = Spot {
+                mode: SpotMode::AiRemove,
+                points: vec![Point::new(0.5, 0.5)],
+                size,
+                feather: 50.0,
+                opacity: 100.0,
+                source_offset: None,
+                mask: None,
+            };
+            let frame = Frame::new(fw, fh, &ds, false);
+            let ppl = frame.px_per_long(fw);
+            let patch = compute_spot_patch(&provider, &img, &frame, ppl, &spot).unwrap();
+            assert!(patch.width <= 2048 && patch.height <= 2048, "patch exceeded MAX_PATCH_SIDE: {}x{}", patch.width, patch.height);
+        }
+    }
 }

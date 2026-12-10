@@ -91,16 +91,28 @@ fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayout
     }
 }
 
-fn make_pipeline(device: &wgpu::Device, pl: &wgpu::PipelineLayout, label: &str, source: &str, entry_point: &str) -> wgpu::ComputePipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
+fn make_pipeline_from(
+    device: &wgpu::Device,
+    pl: &wgpu::PipelineLayout,
+    label: &str,
+    module: &wgpu::ShaderModule,
+    entry_point: &str,
+) -> wgpu::ComputePipeline {
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(pl),
-        module: &module,
+        module,
         entry_point: Some(entry_point),
-        compilation_options: Default::default(),
+        // Every kernel writes all live workgroup memory elements before reading them; skipping
+        // zero-init prevents DX12 FXC /O3 from unrolling 2048-element zero loops (~55 s stall).
+        compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
         cache: None,
     })
+}
+
+fn make_pipeline(device: &wgpu::Device, pl: &wgpu::PipelineLayout, label: &str, source: &str, entry_point: &str) -> wgpu::ComputePipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
+    make_pipeline_from(device, pl, label, &module, entry_point)
 }
 
 fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
@@ -206,15 +218,21 @@ fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
         immediate_size: 0,
     });
 
-    let fft_src = include_str!("wgsl/lama_fft.wgsl");
-    let ops_src = include_str!("wgsl/lama_ops.wgsl");
-    let fft_rfft_rows = make_pipeline(&device, &fft_pl, "lama_rfft_rows", fft_src, "rfft_rows");
-    let fft_rfft_cols = make_pipeline(&device, &fft_pl, "lama_rfft_cols", fft_src, "rfft_cols");
-    let fft_irfft_cols = make_pipeline(&device, &fft_pl, "lama_irfft_cols", fft_src, "irfft_cols");
-    let fft_irfft_rows_add = make_pipeline(&device, &fft_pl, "lama_irfft_rows_add", fft_src, "irfft_rows_add");
-    let op_chw4_to_nhwc4 = make_pipeline(&device, &ops_pl, "lama_chw4_to_nhwc4", ops_src, "chw4_to_nhwc4");
-    let op_nhwc4_to_chw3 = make_pipeline(&device, &ops_pl, "lama_nhwc4_to_chw3", ops_src, "nhwc4_to_chw3");
-    let op_concat_nhwc = make_pipeline(&device, &ops_pl, "lama_concat_nhwc", ops_src, "concat_nhwc");
+    let fft_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("lama_fft"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("wgsl/lama_fft.wgsl").into()),
+    });
+    let ops_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("lama_ops"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("wgsl/lama_ops.wgsl").into()),
+    });
+    let fft_rfft_rows = make_pipeline_from(&device, &fft_pl, "lama_rfft_rows", &fft_mod, "rfft_rows");
+    let fft_rfft_cols = make_pipeline_from(&device, &fft_pl, "lama_rfft_cols", &fft_mod, "rfft_cols");
+    let fft_irfft_cols = make_pipeline_from(&device, &fft_pl, "lama_irfft_cols", &fft_mod, "irfft_cols");
+    let fft_irfft_rows_add = make_pipeline_from(&device, &fft_pl, "lama_irfft_rows_add", &fft_mod, "irfft_rows_add");
+    let op_chw4_to_nhwc4 = make_pipeline_from(&device, &ops_pl, "lama_chw4_to_nhwc4", &ops_mod, "chw4_to_nhwc4");
+    let op_nhwc4_to_chw3 = make_pipeline_from(&device, &ops_pl, "lama_nhwc4_to_chw3", &ops_mod, "nhwc4_to_chw3");
+    let op_concat_nhwc = make_pipeline_from(&device, &ops_pl, "lama_concat_nhwc", &ops_mod, "concat_nhwc");
 
     if let Some(err) = pollster::block_on(scope.pop()) {
         return Err(format!("{}: shader compilation failed ({err})", info.name));
@@ -403,7 +421,7 @@ struct GpuBlock {
 }
 
 fn blocks(n_aligned: usize, cin: usize) -> (u32, u32, u32) {
-    let bn = if n_aligned.is_multiple_of(64) { 64 } else { 32 };
+    let bn = if n_aligned.is_multiple_of(64) || n_aligned <= 32 { 64 } else { 32 };
     let bk = if cin.is_multiple_of(16) {
         16
     } else if cin.is_multiple_of(8) {
@@ -418,12 +436,18 @@ fn round_up(v: usize, to: usize) -> usize {
     v.div_ceil(to) * to
 }
 
-fn upload_f32(device: &wgpu::Device, label: &str, data: &[f32]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+fn upload_f32(d: &Dev, label: &str, data: &[f32]) -> wgpu::Buffer {
+    let bytes: &[u8] = bytemuck::cast_slice(data);
+    let b = d.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        contents: bytemuck::cast_slice(data),
-        usage: wgpu::BufferUsages::STORAGE,
-    })
+        size: (bytes.len() as u64).next_multiple_of(4).max(16),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !bytes.is_empty() {
+        d.queue.write_buffer(&b, 0, bytes);
+    }
+    b
 }
 
 fn upload_conv(d: &Dev, f: &FoldedConv) -> Result<GpuConv, String> {
@@ -442,18 +466,7 @@ fn upload_conv(d: &Dev, f: &FoldedConv) -> Result<GpuConv, String> {
     }
     let mut b = vec![0.0f32; npad];
     b[..f.out_c].copy_from_slice(&f.bias);
-    Ok(GpuConv {
-        weight: upload_f32(&d.device, "lama_w", &w),
-        bias: upload_f32(&d.device, "lama_b", &b),
-        c0: f.in_c,
-        c1: 0,
-        n,
-        npad,
-        k: f.k,
-        bm,
-        bn,
-        bk,
-    })
+    Ok(GpuConv { weight: upload_f32(d, "lama_w", &w), bias: upload_f32(d, "lama_b", &b), c0: f.in_c, c1: 0, n, npad, k: f.k, bm, bn, bk })
 }
 
 fn upload_conv_pair(d: &Dev, a: &FoldedConv, b_conv: &FoldedConv) -> Result<GpuConv, String> {
@@ -481,8 +494,8 @@ fn upload_conv_pair(d: &Dev, a: &FoldedConv, b_conv: &FoldedConv) -> Result<GpuC
         bias[co] = a.bias[co] + b_conv.bias[co];
     }
     Ok(GpuConv {
-        weight: upload_f32(&d.device, "lama_w_pair", &w),
-        bias: upload_f32(&d.device, "lama_b_pair", &bias),
+        weight: upload_f32(d, "lama_w_pair", &w),
+        bias: upload_f32(d, "lama_b_pair", &bias),
         c0: a.in_c,
         c1: b_conv.in_c,
         n,
@@ -509,16 +522,7 @@ fn upload_conv_t(d: &Dev, f: &FoldedConvTranspose) -> Result<GpuConvT, String> {
     }
     let mut b = vec![0.0f32; npad];
     b[..f.out_c].copy_from_slice(&f.bias);
-    Ok(GpuConvT {
-        weight: upload_f32(&d.device, "lama_wt", &w),
-        bias: upload_f32(&d.device, "lama_bt", &b),
-        cin: f.in_c,
-        cout: f.out_c,
-        npad,
-        bm,
-        bn,
-        bk,
-    })
+    Ok(GpuConvT { weight: upload_f32(d, "lama_wt", &w), bias: upload_f32(d, "lama_bt", &b), cin: f.in_c, cout: f.out_c, npad, bm, bn, bk })
 }
 
 fn upload_ffc(d: &Dev, f: &FoldedFfc) -> Result<GpuFfc, String> {

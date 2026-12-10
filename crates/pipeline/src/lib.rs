@@ -731,6 +731,10 @@ pub fn inpaint_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &R
     let effective = s.effective();
     let mut rendition = settings_for(&effective, req).into_owned();
     rendition.spots.clear();
+    // Keep inpaint_tap in canonical unflipped, uncropped normalized oriented space so cached patches
+    // match `Frame::out_to_norm` even after later crops, straightens, or horizontal/vertical flips.
+    rendition.crop.flip_h = false;
+    rendition.crop.flip_v = false;
     let mut req_uncropped = *req;
     req_uncropped.apply_crop = false;
     let plan = plan(src, info, &rendition, &req_uncropped);

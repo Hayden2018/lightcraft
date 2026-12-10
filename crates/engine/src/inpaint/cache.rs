@@ -15,7 +15,7 @@ use lightcraft_preview::Hasher128;
 /// Subfolder inside the library directory holding cached AI removal patches.
 pub const DIR: &str = "inpaint";
 /// Cache algorithm/format version; bump to invalidate cached patches cleanly.
-const VERSION: &str = "ai-inpaint-1";
+const VERSION: &str = "ai-inpaint-2";
 const MAGIC: &[u8; 8] = b"LCINP1\0\0";
 /// Header length in bytes: magic(8) + key(8) + w(8) + h(8) + rect(32) + body_len(8) + checksum(8).
 const HEADER_LEN: usize = 80;
@@ -25,7 +25,7 @@ const MAX_PATCH_PIXELS: usize = 4096 * 4096;
 /// Stable 64-bit cache key for AI Remove spot `spot_idx` on `photo` with `settings` and `model_tag`.
 ///
 /// Intentionally excludes crop, white balance, exposure, tone, color grading, and `spot_idx`'s own
-/// `opacity`/`feather`, so interactive slider drags never invalidate or recompute the AI patch.
+/// `opacity`, so interactive slider drags never invalidate or recompute the AI patch.
 pub fn spot_key(p: &Photo, settings: &DevelopSettings, spot_idx: usize, model_tag: &str) -> u64 {
     let mut h = Hasher128::new();
     h.str(VERSION).str(model_tag).str(&crate::media::content_key(p)).u64(crate::media::lens_key(p));
@@ -36,16 +36,17 @@ pub fn spot_key(p: &Photo, settings: &DevelopSettings, spot_idx: usize, model_ta
     h.u64(u64::from(settings.optics.lens_profile));
     h.u64(u64::from(settings.optics.remove_ca));
     // Preceding spots affect the pixels under `spot_idx`; hash them completely, and hash `spot_idx`
-    // without opacity/feather so opacity/feather adjustments re-blend instantaneously.
+    // with its feather (which sets the outer masked band) but without opacity so opacity stays instant.
     for (i, sp) in settings.spots.iter().enumerate().take(spot_idx + 1) {
         hash_spot(&mut h, sp, i < spot_idx);
     }
     h.finish().0 as u64 | 1
 }
 
-fn hash_spot(h: &mut Hasher128, sp: &Spot, include_blend: bool) {
+fn hash_spot(h: &mut Hasher128, sp: &Spot, include_opacity: bool) {
     h.u64(sp.mode as u64);
     h.u64(sp.size.to_bits());
+    h.u64(sp.feather.to_bits());
     h.u64(sp.points.len() as u64);
     for pt in &sp.points {
         h.u64(pt.x.to_bits());
@@ -67,8 +68,7 @@ fn hash_spot(h: &mut Hasher128, sp: &Spot, include_blend: bool) {
             }
         }
     }
-    if include_blend {
-        h.u64(sp.feather.to_bits());
+    if include_opacity {
         h.u64(sp.opacity.to_bits());
     }
 }

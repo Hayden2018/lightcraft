@@ -4,8 +4,8 @@
 // - Spatial tensor:   [h, w, ch]
 // - Frequency tensor: [h, w_half, 2 * ch] with interleaved channels (2*c = Re, 2*c+1 = Im),
 //   ready for direct 1x1 NHWC convolution in `lama_conv.wgsl`.
-// - Fixed 7-stage loop (log2(128)) with uniform top-level `workgroupBarrier()` so DX12 FXC
-//   statically proves uniform synchronization (no X3663).
+// - Dynamic uniform-bound stage loop (`p.log2_w` / `p.log2_h`) with top-level `workgroupBarrier()`
+//   so DX12 FXC compiles quickly without unrolling and keeps uniform synchronization (no X3663).
 
 struct P {
     h: u32,
@@ -29,15 +29,7 @@ var<workgroup> sm_re: array<f32, 128>;
 var<workgroup> sm_im: array<f32, 128>;
 
 fn bitrev(x: u32, bits: u32) -> u32 {
-    var v = x;
-    var r = 0u;
-    for (var i = 0u; i < 7u; i++) {
-        if (i < bits) {
-            r = (r << 1u) | (v & 1u);
-            v = v >> 1u;
-        }
-    }
-    return r;
+    return reverseBits(x) >> (32u - bits);
 }
 
 fn butterfly_stage(tid: u32, stage: u32, pairs: u32, sign: f32) {
@@ -77,10 +69,8 @@ fn rfft_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     }
     workgroupBarrier();
     let pairs = p.w >> 1u;
-    for (var stage = 0u; stage < 7u; stage++) {
-        if (stage < p.log2_w) {
-            butterfly_stage(tid, stage, pairs, -1.0);
-        }
+    for (var stage = 0u; stage < p.log2_w; stage++) {
+        butterfly_stage(tid, stage, pairs, -1.0);
         workgroupBarrier();
     }
     if (tid < p.w_half) {
@@ -106,10 +96,8 @@ fn rfft_cols(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
     }
     workgroupBarrier();
     let pairs = p.h >> 1u;
-    for (var stage = 0u; stage < 7u; stage++) {
-        if (stage < p.log2_h) {
-            butterfly_stage(tid, stage, pairs, -1.0);
-        }
+    for (var stage = 0u; stage < p.log2_h; stage++) {
+        butterfly_stage(tid, stage, pairs, -1.0);
         workgroupBarrier();
     }
     if (tid < p.h) {
@@ -135,10 +123,8 @@ fn irfft_cols(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     }
     workgroupBarrier();
     let pairs = p.h >> 1u;
-    for (var stage = 0u; stage < 7u; stage++) {
-        if (stage < p.log2_h) {
-            butterfly_stage(tid, stage, pairs, 1.0);
-        }
+    for (var stage = 0u; stage < p.log2_h; stage++) {
+        butterfly_stage(tid, stage, pairs, 1.0);
         workgroupBarrier();
     }
     if (tid < p.h) {
@@ -180,10 +166,8 @@ fn irfft_rows_add(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     }
     workgroupBarrier();
     let pairs = p.w >> 1u;
-    for (var stage = 0u; stage < 7u; stage++) {
-        if (stage < p.log2_w) {
-            butterfly_stage(tid, stage, pairs, 1.0);
-        }
+    for (var stage = 0u; stage < p.log2_w; stage++) {
+        butterfly_stage(tid, stage, pairs, 1.0);
         workgroupBarrier();
     }
     if (tid < p.w) {
