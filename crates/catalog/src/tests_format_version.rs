@@ -615,12 +615,14 @@ fn op_variants_are_versioned() {
             Op::SetFolderRecord { .. } => 6,
             Op::SetAsShotWb { .. } => 7,
             Op::SetHistoryCursor { .. } => 8,
+            Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v15: `Enhance.denoise_model` (v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
-    /// v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 15;
-    let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
+    /// v17: `SpotMode::AiRemove`, `Spot.mask` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and
+    /// `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and
+    /// `Op::SetContent.preview_checked`).
+    const NEWEST_FIELDS: u32 = 17;
+    let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -1210,16 +1212,16 @@ fn the_report_says_whether_the_store_keeps_files() {
     assert!(r.kept_files);
 }
 
-/// A v15 library opens cleanly, upgrades to v16, and persists AI Remove spots with optional segmentation grids.
+/// A v16 library opens cleanly, upgrades to v17, and persists AI Remove spots with optional segmentation grids.
 #[test]
-fn v15_library_upgrades_and_persists_ai_remove_spots() {
+fn v16_library_upgrades_and_persists_ai_remove_spots() {
     let (base, log, full) = legacy_parts();
     let m = MemStore::new();
-    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":16,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
     m.set(LOG, log.into_bytes());
     let (mut j, mut c, r) = Journal::open(Box::new(m.clone())).unwrap();
     assert_eq!(c.to_snapshot(), full.to_snapshot());
-    assert_eq!((r.replayed, r.upgraded_from), (1, Some(15)));
+    assert_eq!((r.replayed, r.upgraded_from), (1, Some(16)));
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
 
     let id = c.photos().next().unwrap().id;
