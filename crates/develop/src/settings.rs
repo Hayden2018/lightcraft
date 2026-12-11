@@ -1312,7 +1312,7 @@ pub enum SpotMode {
     Clone,
     /// Content-aware: the spot is rebuilt from patches of its surroundings (no single source).
     Fill,
-    /// Local AI object removal (inpainting, e.g. Big-LaMa): cached scene-linear patch composited non-destructively.
+    /// Local AI object removal (inpainting, FLUX.2-klein-4B FP8): cached scene-linear patch composited non-destructively.
     #[serde(alias = "ai_remove", alias = "aiRemove")]
     AiRemove,
 }

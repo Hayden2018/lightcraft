@@ -1,4 +1,4 @@
-//! Background Big-LaMa model downloader with Activity Stack progress and cancellation.
+//! Background FLUX.2-klein model downloader with Activity Stack progress and cancellation.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -136,7 +136,7 @@ impl Downloader {
             let error = match r {
                 Ok(Ok(())) => {
                     s.finished.store(true, Ordering::SeqCst);
-                    log::info!("Big-LaMa model downloaded to {}", dir.display());
+                    log::info!("FLUX.2-klein model downloaded to {}", dir.display());
                     None
                 }
                 Ok(Err(e)) => Some(e.to_string()),

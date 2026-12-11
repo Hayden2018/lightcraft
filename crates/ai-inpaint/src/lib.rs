@@ -1,24 +1,27 @@
 //! Pure-Rust local AI object removal (inpainting) for LightCraft (L3).
 //!
-//! Phase 1 implements **Big-LaMa** (`FFCResNetGenerator`, Apache-2.0, ~195 MiB) in pure Rust:
-//! - CPU execution everywhere via `candle-core` + pure-Rust radix-2 2D RFFT/IRFFT (`fft.rs`).
-//! - Metal GPU execution on macOS via `candle-core`'s Metal backend.
-//! - Cross-platform GPU execution on Windows DX12 / Linux Vulkan / macOS Metal through the
-//!   [`InpaintAccel`] trait implemented in `lightcraft-gpu` (mirroring `BackboneAccel` in
-//!   `lightcraft-segment`).
-//! - Behind the provider-agnostic [`InpaintProvider`] trait so generative Phase 2 backends can
-//!   plug into the same pipeline, `.lcinp` cache, and UI later.
+//! Implements **FLUX.2 [klein] 4B FP8** (4-step distilled, Apache-2.0, Qwen3-free via a 15 MiB
+//! precomputed prompt embedding) in pure Rust:
+//! - `AutoencoderKLFlux2` + `Flux2Transformer2DModel` (5 double-stream + 20 single-stream MMDiT
+//!   blocks, `F8_E4M3` weights) + `FlowMatchEulerDiscreteScheduler` (4 steps).
+//! - CPU execution everywhere via `candle-core`, Metal GPU on macOS, and cross-platform GPU
+//!   execution on Windows DX12 / Linux Vulkan / macOS Metal via the [`InpaintAccel`] trait
+//!   implemented in `lightcraft-gpu`.
 //!
-//! Zero `unsafe` code, zero C/C++ runtime dependencies.
+//! Zero `unsafe` code, zero Python or C/C++ runtime dependencies.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fetch;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod fft;
+pub mod prefill;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod lama;
+pub mod scheduler;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod transformer;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod vae;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod weights;
 
@@ -29,22 +32,30 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use candle_core::Device;
 #[cfg(not(target_arch = "wasm32"))]
-pub use weights::{FoldedBlock, FoldedConv, FoldedConvTranspose, FoldedFfc, FoldedLama, FoldedSpectral, LamaConfig, Weights};
+pub use weights::{
+    Conv2dW, DoubleBlockW, F32Linear, FP8_E4M3_LUT, Flux2Config, Flux2Weights, Fp8Linear, GroupNormW, LinearBiasW, SingleBlockW, VaeAttnW,
+    VaeDownBlockW, VaeResnetW, VaeUpBlockW, VaeWeights, classify_model_file, validate_transformer_header,
+};
 
-/// Model weights filename inside the Big-LaMa model directory.
-pub const WEIGHTS_FILE: &str = "big-lama.safetensors";
+/// FP8 transformer checkpoint filename inside the FLUX.2-klein model directory.
+pub const TRANSFORMER_FILE: &str = "flux-2-klein-4b-fp8.safetensors";
+/// `AutoencoderKLFlux2` VAE filename inside the FLUX.2-klein model directory.
+pub const VAE_FILE: &str = "vae.safetensors";
+/// Precomputed Qwen3 removal prompt embedding filename inside the FLUX.2-klein model directory.
+pub const EMBED_FILE: &str = "remove_and_fill.safetensors";
 
-/// Maximum side (pixels) for Big-LaMa crops before downscaling.
-pub const MAX_SIDE: usize = 1024;
-
-/// Minimum side (pixels) for Big-LaMa crops (bottleneck 8×8).
-pub const MIN_SIDE: usize = 64;
+/// Default model inference steps for the 4-step distilled FLUX.2-klein-4B FP8 checkpoint.
+pub const DEFAULT_STEPS: usize = 4;
+/// Maximum side (pixels) for FLUX.2-klein crops (multiples of 16).
+pub const MAX_SIDE: usize = 768;
+/// Minimum side (pixels) for FLUX.2-klein crops (multiples of 16).
+pub const MIN_SIDE: usize = 128;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("AI Remove model: {0}")]
     Model(String),
-    #[error("AI Remove model files not found in {0} (expected big-lama.safetensors)")]
+    #[error("AI Remove model files not found in {0} (expected flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors)")]
     Missing(PathBuf),
     #[error("invalid inpaint input: {0}")]
     InvalidInput(String),
@@ -55,23 +66,25 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Whether `dir` contains a Big-LaMa weights file.
+/// Whether `dir` contains all three FLUX.2-klein-4B FP8 model files.
 pub fn is_model_dir(dir: &Path) -> bool {
-    dir.join(WEIGHTS_FILE).is_file()
+    dir.join(TRANSFORMER_FILE).is_file() && dir.join(VAE_FILE).is_file() && dir.join(EMBED_FILE).is_file()
 }
 
-/// Snap `(w, h)` upward to valid Big-LaMa power-of-two-bottleneck dimensions in
-/// `{64, 128, 256, 512, 1024}`, clamped to `max_side` (default `1024`).
+/// Snap `(w, h)` to valid FLUX.2-klein dimensions (multiples of 16, `128..=max_side`) preserving aspect ratio.
 pub fn snapped_size(w: usize, h: usize, max_side: usize) -> (usize, usize) {
-    let cap = max_side.clamp(MIN_SIDE, MAX_SIDE);
-    let snap = |v: usize| -> usize {
-        let mut s = MIN_SIDE;
-        while s < v && s * 2 <= cap {
-            s *= 2;
-        }
-        s
-    };
-    (snap(w), snap(h))
+    let cap = (max_side.clamp(MIN_SIDE, 1024) / 16) * 16;
+    let (w, h) = (w.max(1), h.max(1));
+    let round16 = |v: f64| -> usize { (((v / 16.0).round() as usize) * 16).clamp(MIN_SIDE, cap) };
+    if w >= h {
+        let in_w = cap.min(((w.div_ceil(16) * 16).max(MIN_SIDE)).min(cap));
+        let in_h = round16(in_w as f64 * (h as f64 / w as f64));
+        (in_w, in_h)
+    } else {
+        let in_h = cap.min(((h.div_ceil(16) * 16).max(MIN_SIDE)).min(cap));
+        let in_w = round16(in_h as f64 * (w as f64 / h as f64));
+        (in_w, in_h)
+    }
 }
 
 /// SHA-256 hex digest of a file on disk (streaming, zero large allocations).
@@ -105,7 +118,7 @@ pub struct InpaintRequest<'a> {
     pub mask: &'a [f32],
     pub width: usize,
     pub height: usize,
-    /// Optional variation seed (ignored by deterministic Phase 1 Big-LaMa; used by generative Phase 2 providers).
+    /// Variation seed (defaults to `42` when `None`).
     pub seed: Option<u64>,
 }
 
@@ -116,10 +129,7 @@ pub struct InpaintOutput {
     pub height: usize,
 }
 
-/// Engine-level abstraction for local (or loopback) AI object removal backends.
-///
-/// Phase 1 implements [`BigLama`] (`supports_variations() == false`); Phase 2 diffusion backends
-/// can implement this trait without touching the pipeline, `.lcinp` cache, or UI.
+/// Engine-level abstraction for local AI object removal backends.
 pub trait InpaintProvider: Send + Sync {
     fn id(&self) -> &str;
     fn supports_variations(&self) -> bool;
@@ -141,214 +151,348 @@ pub fn best_device() -> Device {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// GPU accelerator interface for Big-LaMa (implemented by `lightcraft-gpu` using `wgpu` WGSL compute).
+/// GPU accelerator interface for FLUX.2-klein-4B FP8 (implemented by `lightcraft-gpu` via `wgpu`).
 pub trait InpaintAccel: Send + Sync {
-    /// Execute the full Big-LaMa generator on `input` (`[4, height, width]` CHW:
-    /// `[r*(1-m), g*(1-m), b*(1-m), m]`). Returns `[3, height, width]` CHW in `[0, 1]`.
-    fn forward(&self, input: &[f32], width: usize, height: usize) -> std::result::Result<Vec<f32>, String>;
+    /// Encode `[3, height, width]` RGB in `[-1, 1]` via `AutoencoderKLFlux2`, returning
+    /// patchified + BN-normalized `[N_lat * in_channels]` (`N_lat = (height/16) * (width/16)`).
+    fn vae_encode(&self, rgb_chw: &[f32], width: usize, height: usize) -> std::result::Result<Vec<f32>, String>;
+
+    /// Run one `Flux2Transformer2DModel` step on `img_tokens` (`[2 * N_lat, in_channels]`) at
+    /// `sigma in [0, 1]`, returning velocity prediction `[N_lat * in_channels]` for the noisy tokens.
+    fn transformer_step(&self, img_tokens: &[f32], latent_h: usize, latent_w: usize, sigma: f32) -> std::result::Result<Vec<f32>, String>;
+
+    /// Decode patchified + BN-normalized `[N_lat * in_channels]` via `AutoencoderKLFlux2`,
+    /// returning `[3, latent_h * 16, latent_w * 16]` in `[0, 1]`.
+    fn vae_decode(&self, latents: &[f32], latent_h: usize, latent_w: usize) -> std::result::Result<Vec<f32>, String>;
+
     /// Human-readable adapter description for Settings and logs.
     fn device(&self) -> String;
-    /// True while LightCraft is shutting down so errors do not trigger CPU fallback during exit.
+
+    /// True once LightCraft has started shutting down.
     fn closing(&self) -> bool {
         false
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Pack `[3, H, W]` sRGB and `[H, W]` mask into Big-LaMa's `[4, H, W]` input tensor:
-/// `channels 0..3 = rgb * (1 - binary_mask)`, `channel 3 = binary_mask`.
-pub fn pack_input(rgb_chw: &[f32], mask: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
-    let hw = width.checked_mul(height).ok_or_else(|| Error::InvalidInput("dimensions overflow".into()))?;
-    if rgb_chw.len() != hw * 3 || mask.len() != hw {
-        return Err(Error::InvalidInput(format!("buffer size mismatch for {width}x{height}: rgb={}, mask={}", rgb_chw.len(), mask.len())));
-    }
-    let mut input = vec![0.0f32; hw * 4];
-    for c in 0..3 {
-        let src = &rgb_chw[c * hw..(c + 1) * hw];
-        let dst = &mut input[c * hw..(c + 1) * hw];
-        for i in 0..hw {
-            let m = if mask[i] >= 0.5 { 1.0f32 } else { 0.0f32 };
-            dst[i] = src[i].clamp(0.0, 1.0) * (1.0 - m);
-        }
-    }
-    let m_dst = &mut input[3 * hw..4 * hw];
-    for i in 0..hw {
-        m_dst[i] = if mask[i] >= 0.5 { 1.0f32 } else { 0.0f32 };
-    }
-    Ok(input)
+enum CpuSource {
+    Loaded(Arc<Flux2Weights>),
+    LazyDir(PathBuf),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Loaded Big-LaMa inpainting model with optional external GPU accelerator and automatic CPU fallback.
-pub struct BigLama {
-    folded: Arc<FoldedLama>,
+struct CpuBackend {
+    vae: vae::Flux2Vae,
+    transformer: transformer::Flux2Transformer,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Loaded FLUX.2-klein-4B FP8 inpainting pipeline with optional `wgpu` GPU accelerator and CPU fallback.
+pub struct Flux2Klein {
+    cfg: Flux2Config,
     device: Device,
-    candle_gen: OnceLock<lama::Generator>,
+    cpu_src: CpuSource,
+    cpu: OnceLock<std::result::Result<CpuBackend, String>>,
     accel: Mutex<Option<Box<dyn InpaintAccel>>>,
+    accel_device: Option<String>,
     fallback: Mutex<Option<String>>,
+    steps: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl BigLama {
-    /// Load Big-LaMa from `dir` on [`best_device`] (Metal on macOS, CPU elsewhere).
+impl Flux2Klein {
+    /// Load weights from `dir` (does not upload to GPU yet).
+    pub fn open_weights(dir: &Path) -> Result<Arc<Flux2Weights>> {
+        Ok(Arc::new(Flux2Weights::load_dir(dir)?))
+    }
+
+    /// Load FLUX.2-klein on [`best_device`] (Metal on macOS, CPU elsewhere).
     pub fn load(dir: &Path) -> Result<Self> {
-        Self::load_on(dir, best_device())
+        let w = Self::open_weights(dir)?;
+        Ok(Self::from_weights(w, best_device()))
     }
 
-    /// Load Big-LaMa from `dir` strictly on CPU.
+    /// Load FLUX.2-klein explicitly on CPU.
     pub fn load_cpu(dir: &Path) -> Result<Self> {
-        Self::load_on(dir, Device::Cpu)
+        let w = Self::open_weights(dir)?;
+        Ok(Self::from_weights(w, Device::Cpu))
     }
 
-    /// Load Big-LaMa from `dir` on `device`.
-    pub fn load_on(dir: &Path, device: Device) -> Result<Self> {
-        let file = dir.join(WEIGHTS_FILE);
-        if !file.is_file() {
-            return Err(Error::Missing(dir.to_path_buf()));
+    /// Build a CPU/Metal `Flux2Klein` from already-loaded weights.
+    pub fn from_weights(weights: Arc<Flux2Weights>, device: Device) -> Self {
+        let cfg = weights.config;
+        let cpu = OnceLock::new();
+        let backend = CpuBackend {
+            vae: vae::Flux2Vae::new(cfg, weights.vae.clone(), device.clone()),
+            transformer: transformer::Flux2Transformer::new(weights.clone(), device.clone()),
+        };
+        let _ = cpu.set(Ok(backend));
+        Self {
+            cfg,
+            device,
+            cpu_src: CpuSource::Loaded(weights),
+            cpu,
+            accel: Mutex::new(None),
+            accel_device: None,
+            fallback: Mutex::new(None),
+            steps: DEFAULT_STEPS,
         }
-        let weights = Weights::open(&file)?;
-        let folded = Arc::new(FoldedLama::from_weights(&weights)?);
-        let generator = lama::Generator::from_folded(&folded, &device)?;
-        let cell = OnceLock::new();
-        let _ = cell.set(generator);
-        Ok(Self { folded, device, candle_gen: cell, accel: Mutex::new(None), fallback: Mutex::new(None) })
     }
 
-    /// Load Big-LaMa with a GPU accelerator (`lightcraft-gpu` wgpu). The Candle CPU generator is
-    /// constructed lazily only if the accelerator fails at runtime.
-    pub fn load_accelerated(folded: Arc<FoldedLama>, accel: Box<dyn InpaintAccel>) -> Self {
-        Self { folded, device: Device::Cpu, candle_gen: OnceLock::new(), accel: Mutex::new(Some(accel)), fallback: Mutex::new(None) }
-    }
-
-    /// Construct directly from pre-folded weights on `device` (useful for tests).
-    pub fn from_folded(folded: Arc<FoldedLama>, device: Device) -> Result<Self> {
-        let generator = lama::Generator::from_folded(&folded, &device)?;
-        let cell = OnceLock::new();
-        let _ = cell.set(generator);
-        Ok(Self { folded, device, candle_gen: cell, accel: Mutex::new(None), fallback: Mutex::new(None) })
-    }
-
-    /// Open and fold a checkpoint from a model directory (so callers can pass the folded weights
-    /// to an accelerator before calling [`Self::load_accelerated`]).
-    pub fn open_folded(dir: &Path) -> Result<Arc<FoldedLama>> {
-        let file = dir.join(WEIGHTS_FILE);
-        if !file.is_file() {
-            return Err(Error::Missing(dir.to_path_buf()));
+    /// Build a GPU-accelerated `Flux2Klein` backed by `accel`. When `lazy_dir` is `Some`, CPU
+    /// weights are NOT retained in system RAM while the GPU holds them (reloaded lazily only if the
+    /// GPU fails mid-session).
+    pub fn load_accelerated(
+        cfg: Flux2Config,
+        accel: Box<dyn InpaintAccel>,
+        fallback_weights: Option<Arc<Flux2Weights>>,
+        lazy_dir: Option<PathBuf>,
+    ) -> Self {
+        let accel_device = Some(accel.device());
+        let cpu_src = match (fallback_weights, lazy_dir) {
+            (Some(w), _) => CpuSource::Loaded(w),
+            (None, Some(dir)) => CpuSource::LazyDir(dir),
+            (None, None) => CpuSource::LazyDir(PathBuf::new()),
+        };
+        Self {
+            cfg,
+            device: Device::Cpu,
+            cpu_src,
+            cpu: OnceLock::new(),
+            accel: Mutex::new(Some(accel)),
+            accel_device,
+            fallback: Mutex::new(None),
+            steps: DEFAULT_STEPS,
         }
-        let weights = Weights::open(&file)?;
-        Ok(Arc::new(FoldedLama::from_weights(&weights)?))
     }
 
-    /// Human-readable name of the active compute device.
+    /// Override denoising step count (default `4` for distilled FP8).
+    pub fn with_steps(mut self, steps: usize) -> Self {
+        self.steps = steps.max(1);
+        self
+    }
+
     pub fn device_name(&self) -> String {
-        if let Some(a) = self.accel.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            return a.device();
+        if let Some(d) = &self.accel_device
+            && self.fallback_reason().is_none()
+        {
+            return d.clone();
         }
         match &self.device {
             Device::Cpu => "CPU".into(),
-            #[cfg(target_os = "macos")]
             Device::Metal(_) => "Metal GPU".into(),
-            _ => format!("{:?}", self.device),
+            Device::Cuda(_) => "CUDA GPU".into(),
         }
     }
 
-    /// Runtime name (`"wgpu"` or `"candle"`).
     pub fn runtime_name(&self) -> &'static str {
-        if self.accel.lock().unwrap_or_else(PoisonError::into_inner).is_some() { "wgpu" } else { "candle" }
+        if self.accel_device.is_some() && self.fallback_reason().is_none() { "wgpu" } else { "candle" }
     }
 
-    /// Reason the accelerator fell back to CPU, if it did.
     pub fn fallback_reason(&self) -> Option<String> {
         self.fallback.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Run raw `[4, height, width]` CHW input through the active backend (with automatic fallback
-    /// from GPU accelerator to CPU if an accelerator call fails outside shutdown).
-    pub fn forward_packed(&self, input: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
-        lama::validate_input_dims(width, height, input.len())?;
-        {
-            let mut guard = self.accel.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(accel) = guard.as_ref() {
-                match accel.forward(input, width, height) {
-                    Ok(out) => return Ok(out),
-                    Err(e) if accel.closing() => return Err(Error::Model(e)),
-                    Err(e) => {
-                        log::warn!("ai-inpaint: GPU accelerator failed ({e}); falling back to CPU");
-                        *self.fallback.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
-                        *guard = None;
-                    }
+    fn cpu_backend(&self) -> Result<&CpuBackend> {
+        let res = self.cpu.get_or_init(|| {
+            let weights = match &self.cpu_src {
+                CpuSource::Loaded(w) => w.clone(),
+                CpuSource::LazyDir(dir) => match Flux2Weights::load_dir(dir) {
+                    Ok(w) => Arc::new(w),
+                    Err(e) => return Err(e.to_string()),
+                },
+            };
+            Ok(CpuBackend {
+                vae: vae::Flux2Vae::new(weights.config, weights.vae.clone(), self.device.clone()),
+                transformer: transformer::Flux2Transformer::new(weights, self.device.clone()),
+            })
+        });
+        res.as_ref().map_err(|e| Error::Model(e.clone()))
+    }
+
+    fn run_gpu_pass(
+        &self,
+        accel: &dyn InpaintAccel,
+        rgb_neg1_1: &[f32],
+        mask_lat: &[f32],
+        width: usize,
+        height: usize,
+        seed: u64,
+    ) -> std::result::Result<Vec<f32>, String> {
+        let (lh, lw) = (height / 16, width / 16);
+        let n_lat = lh * lw;
+        let ch = self.cfg.in_channels;
+        let image_latents = accel.vae_encode(rgb_neg1_1, width, height)?;
+        let sigmas = scheduler::flow_match_sigmas(n_lat, self.steps);
+        let noise = scheduler::seeded_randn(seed, n_lat * ch);
+        let mut latents = noise.clone();
+        let mut combined = vec![0.0f32; 2 * n_lat * ch];
+        combined[n_lat * ch..].copy_from_slice(&image_latents);
+
+        for i in 0..self.steps {
+            combined[..n_lat * ch].copy_from_slice(&latents);
+            let v_pred = accel.transformer_step(&combined, lh, lw, sigmas[i])?;
+            let dt = sigmas[i + 1] - sigmas[i];
+            let s_next = sigmas[i + 1];
+            for tok in 0..n_lat {
+                let m = mask_lat[tok];
+                let inv_m = 1.0 - m;
+                let base = tok * ch;
+                for c in 0..ch {
+                    let k = base + c;
+                    let stepped = latents[k] + dt * v_pred[k];
+                    let proper = if i + 1 < self.steps { s_next * noise[k] + (1.0 - s_next) * image_latents[k] } else { image_latents[k] };
+                    latents[k] = inv_m * proper + m * stepped;
                 }
             }
         }
-        let generator = match self.candle_gen.get() {
-            Some(g) => g,
-            None => {
-                let g = lama::Generator::from_folded(&self.folded, &self.device)?;
-                let _ = self.candle_gen.set(g);
-                self.candle_gen.get().ok_or_else(|| Error::Model("failed to initialize CPU generator".into()))?
+        accel.vae_decode(&latents, lh, lw)
+    }
+
+    fn run_cpu_pass(&self, rgb_neg1_1: &[f32], mask_lat: &[f32], width: usize, height: usize, seed: u64) -> Result<Vec<f32>> {
+        let cpu = self.cpu_backend()?;
+        let (lh, lw) = (height / 16, width / 16);
+        let n_lat = lh * lw;
+        let ch = self.cfg.in_channels;
+        let image_latents = cpu.vae.encode(rgb_neg1_1, width, height)?;
+        let sigmas = scheduler::flow_match_sigmas(n_lat, self.steps);
+        let noise = scheduler::seeded_randn(seed, n_lat * ch);
+        let mut latents = noise.clone();
+        let mut combined = vec![0.0f32; 2 * n_lat * ch];
+        combined[n_lat * ch..].copy_from_slice(&image_latents);
+
+        for i in 0..self.steps {
+            combined[..n_lat * ch].copy_from_slice(&latents);
+            let v_pred = cpu.transformer.step(&combined, lh, lw, sigmas[i])?;
+            let dt = sigmas[i + 1] - sigmas[i];
+            let s_next = sigmas[i + 1];
+            for tok in 0..n_lat {
+                let m = mask_lat[tok];
+                let inv_m = 1.0 - m;
+                let base = tok * ch;
+                for c in 0..ch {
+                    let k = base + c;
+                    let stepped = latents[k] + dt * v_pred[k];
+                    let proper = if i + 1 < self.steps { s_next * noise[k] + (1.0 - s_next) * image_latents[k] } else { image_latents[k] };
+                    latents[k] = inv_m * proper + m * stepped;
+                }
             }
-        };
-        generator.forward(input, width, height)
+        }
+        cpu.vae.decode(&latents, lh, lw)
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl InpaintProvider for BigLama {
+/// Bilinearly downsample binary mask `[h, w]` to `[lh, lw]` (matching `Flux2KleinInpaintPipeline`).
+fn downsample_mask_bilinear(mask: &[f32], w: usize, h: usize, lw: usize, lh: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; lw * lh];
+    for y in 0..lh {
+        let sy = ((y as f32 + 0.5) * (h as f32 / lh as f32) - 0.5).clamp(0.0, (h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = sy - y0 as f32;
+        for x in 0..lw {
+            let sx = ((x as f32 + 0.5) * (w as f32 / lw as f32) - 0.5).clamp(0.0, (w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = sx - x0 as f32;
+            let p00 = if mask[y0 * w + x0] >= 0.5 { 1.0 } else { 0.0 };
+            let p10 = if mask[y0 * w + x1] >= 0.5 { 1.0 } else { 0.0 };
+            let p01 = if mask[y1 * w + x0] >= 0.5 { 1.0 } else { 0.0 };
+            let p11 = if mask[y1 * w + x1] >= 0.5 { 1.0 } else { 0.0 };
+            let top = p00 + (p10 - p00) * fx;
+            let bot = p01 + (p11 - p01) * fx;
+            out[y * lw + x] = (top + (bot - top) * fy).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl InpaintProvider for Flux2Klein {
     fn id(&self) -> &str {
-        "big-lama"
+        "flux2-klein-4b-fp8"
     }
 
     fn supports_variations(&self) -> bool {
-        false
+        true
     }
 
     fn inpaint(&self, req: &InpaintRequest<'_>) -> Result<InpaintOutput> {
-        let input = pack_input(req.rgb_chw, req.mask, req.width, req.height)?;
-        let rgb_chw = self.forward_packed(&input, req.width, req.height)?;
-        Ok(InpaintOutput { rgb_chw, width: req.width, height: req.height })
+        let (w, h) = (req.width, req.height);
+        if w == 0 || h == 0 || !w.is_multiple_of(16) || !h.is_multiple_of(16) {
+            return Err(Error::InvalidInput(format!("FLUX.2-klein dimensions {w}x{h} must be non-zero multiples of 16")));
+        }
+        let hw = w * h;
+        if req.rgb_chw.len() != 3 * hw || req.mask.len() != hw {
+            return Err(Error::InvalidInput("rgb_chw or mask length does not match width*height".into()));
+        }
+
+        // Prefill masked region with smooth harmonic interpolation so reference tokens never copy
+        // the masked object back into the hole, then map [0, 1] -> [-1, 1] for AutoencoderKLFlux2.
+        let prefilled = prefill::prefill_masked_rgb(req.rgb_chw, req.mask, w, h);
+        let rgb_neg1_1: Vec<f32> = prefilled.into_iter().map(|v| v.clamp(0.0, 1.0) * 2.0 - 1.0).collect();
+        let mask_lat = downsample_mask_bilinear(req.mask, w, h, w / 16, h / 16);
+        let seed = req.seed.unwrap_or(42);
+
+        // Try GPU accelerator first; automatically fall back to Candle CPU on any GPU error.
+        let gpu_try = {
+            let mut guard = self.accel.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(accel) = guard.as_ref() {
+                if accel.closing() {
+                    return Err(Error::Model("LightCraft is closing".into()));
+                }
+                match self.run_gpu_pass(accel.as_ref(), &rgb_neg1_1, &mask_lat, w, h, seed) {
+                    Ok(out) => Some(out),
+                    Err(why) => {
+                        log::warn!("ai-inpaint: GPU failed ({why}); falling back to CPU");
+                        *self.fallback.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+                        *guard = None;
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
+        let rgb_chw = match gpu_try {
+            Some(out) => out,
+            None => self.run_cpu_pass(&rgb_neg1_1, &mask_lat, w, h, seed)?,
+        };
+        Ok(InpaintOutput { rgb_chw, width: w, height: h })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BigLama, Device, FoldedLama, InpaintAccel, InpaintProvider, InpaintRequest, LamaConfig, MAX_SIDE, snapped_size, weights};
+    use super::{Flux2Config, Flux2Klein, InpaintProvider, InpaintRequest, snapped_size, weights};
+    use candle_core::Device;
     use std::sync::Arc;
 
     #[test]
-    fn snapped_size_picks_powers_of_two_bottleneck() {
-        assert_eq!(snapped_size(20, 30, MAX_SIDE), (64, 64));
-        assert_eq!(snapped_size(64, 100, MAX_SIDE), (64, 128));
-        assert_eq!(snapped_size(300, 600, MAX_SIDE), (512, 1024));
-        assert_eq!(snapped_size(2000, 1500, MAX_SIDE), (1024, 1024));
-    }
-
-    struct FailingAccel;
-    impl InpaintAccel for FailingAccel {
-        fn forward(&self, _: &[f32], _: usize, _: usize) -> std::result::Result<Vec<f32>, String> {
-            Err("simulated GPU error".into())
-        }
-        fn device(&self) -> String {
-            "Mock GPU".into()
-        }
+    fn snapped_size_preserves_aspect_in_multiples_of_16() {
+        assert_eq!(snapped_size(768, 768, 768), (768, 768));
+        assert_eq!(snapped_size(1200, 800, 768), (768, 512));
+        assert_eq!(snapped_size(300, 200, 768), (304, 208));
+        assert_eq!(snapped_size(64, 64, 768), (128, 128));
     }
 
     #[test]
-    fn provider_falls_back_to_cpu_when_accelerator_errors() {
-        let w = weights::synthetic_weights(LamaConfig::TINY_TEST, 99);
-        let folded = Arc::new(FoldedLama::from_weights_with_config(&w, LamaConfig::TINY_TEST).unwrap());
-        let model = BigLama::load_accelerated(folded, Box::new(FailingAccel));
-        assert_eq!(model.id(), "big-lama");
-        assert!(!model.supports_variations());
-        assert_eq!(model.runtime_name(), "wgpu");
-
-        let (width, height) = (64, 64);
-        let rgb = vec![0.4f32; 3 * width * height];
-        let mut mask = vec![0.0f32; width * height];
-        mask[32 * width + 32] = 1.0;
-        let out = model.inpaint(&InpaintRequest { rgb_chw: &rgb, mask: &mask, width, height, seed: None }).unwrap();
-        assert_eq!((out.width, out.height, out.rgb_chw.len()), (width, height, 3 * width * height));
-        assert_eq!(model.runtime_name(), "candle");
-        assert!(model.fallback_reason().is_some_and(|s| s.contains("simulated GPU error")));
-        let _ = Device::Cpu;
+    fn synthetic_tiny_flux2_cpu_end_to_end_produces_finite_rgb() {
+        let w = Arc::new(weights::synthetic_weights(Flux2Config::TINY_TEST, 7));
+        let model = Flux2Klein::from_weights(w, Device::Cpu).with_steps(2);
+        let (width, height) = (32, 32);
+        let hw = width * height;
+        let rgb: Vec<f32> = (0..3 * hw).map(|i| (i % 97) as f32 / 97.0).collect();
+        let mut mask = vec![0.0f32; hw];
+        for y in 8..24 {
+            for x in 8..24 {
+                mask[y * width + x] = 1.0;
+            }
+        }
+        let out = model.inpaint(&InpaintRequest { rgb_chw: &rgb, mask: &mask, width, height, seed: Some(123) }).unwrap();
+        assert_eq!(out.rgb_chw.len(), 3 * hw);
+        assert!(out.rgb_chw.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
     }
 }

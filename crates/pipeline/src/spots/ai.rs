@@ -1,6 +1,6 @@
 //! Non-destructive AI object removal (inpainting) pipeline helpers:
-//! - Invertible scene-linear Rec.2020 ↔ sRGB HDR transfer (`CropTransfer`) so Big-LaMa runs on
-//!   natural `[0, 1]` sRGB without clipping sky/specular highlights `> 1.0`.
+//! - Invertible scene-linear Rec.2020 ↔ sRGB HDR transfer (`CropTransfer`) so the AI inpainting
+//!   model runs on natural `[0, 1]` sRGB without clipping sky/specular highlights `> 1.0`.
 //! - Log-domain Laplace boundary pinning (`membrane_fill`) and surrounding-ring grain matching
 //!   (`finish_ai_patch`) so high-ISO RAW patches blend seamlessly at 100% zoom.
 //! - Fast resolution-independent compositing (`apply_ai_spot`) of cached pre-WB linear Rec.2020
@@ -140,7 +140,7 @@ impl CropTransfer {
         }
     }
 
-    /// Encode linear Rec.2020 crop into `[3, H, W]` CHW sRGB `[0, 1]` for Big-LaMa.
+    /// Encode linear Rec.2020 crop into `[3, H, W]` CHW sRGB `[0, 1]` for AI inpainting.
     pub fn encode_chw(&self, crop: &Rgb32f) -> Vec<f32> {
         let hw = crop.width * crop.height;
         let mut out = vec![0.0f32; 3 * hw];
@@ -475,12 +475,43 @@ pub fn spot_norm_bounds(spot: &Spot) -> Option<[f64; 4]> {
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
 }
 
-/// Inner (100% replaced) and outer (feathers to 0%) pixel radii of a brushed AI Remove spot,
-/// matching the Remove tool's outside-feather cursor (`retouch.rs::feather_band(true, r, feather)`).
+/// Solid (100% replaced) and outer-feather pixel radii of a brushed AI Remove spot.
+///
+/// The Remove brush draws its bright solid outline at `solid = r * (1 + 0.3 * f)`. Making the
+/// entire painted `<= solid` area 100% replaced and feathering strictly *outside* `solid` across a
+/// resolution-scaled ramp (matching FLUX.2-klein's 16 px latent grid) prevents both original-pixel
+/// leaks along the painted edge and sharp cutout seams even at low Feather values.
 fn ai_brush_radii(spot: &Spot, ppl: f64) -> (f32, f32) {
     let r = super::radius_px(spot.size, ppl) as f32;
     let f = (spot.feather / 100.0).clamp(0.0, 1.0) as f32;
-    (r, r * (1.0 + 0.3 * f))
+    let solid = r * (1.0 + 0.3 * f);
+    let base_feather = (ppl as f32 * 0.008).clamp(3.0, 24.0);
+    let feather_pad = (r * 0.35 * f).max(base_feather * (0.5 + 0.5 * f));
+    (solid, solid + feather_pad)
+}
+
+/// Exact distance from `(px, py)` to the continuous polyline `pts` (capsules between consecutive
+/// stroke points, eliminating dab-to-dab scalloping along fast dragged brush trajectories).
+fn segment_distance(pts: &[(f32, f32)], px: f32, py: f32) -> f32 {
+    if pts.is_empty() {
+        return f32::MAX;
+    }
+    if pts.len() == 1 {
+        let (dx, dy) = (px - pts[0].0, py - pts[0].1);
+        return (dx * dx + dy * dy).sqrt();
+    }
+    let mut best_sq = f32::MAX;
+    for w in pts.windows(2) {
+        let (ax, ay) = w[0];
+        let (bx, by) = w[1];
+        let (abx, aby) = (bx - ax, by - ay);
+        let len_sq = abx * abx + aby * aby;
+        let t = if len_sq > 1e-8 { (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+        let (cx, cy) = (ax + abx * t, ay + aby * t);
+        let (dx, dy) = (px - cx, py - cy);
+        best_sq = best_sq.min(dx * dx + dy * dy);
+    }
+    best_sq.sqrt()
 }
 
 /// Output-pixel bounding box `[x0, y0, x1, y1)` of an AI Remove spot (brush or `SegMask`).
@@ -603,7 +634,7 @@ fn sample_seg_mask(seg: &SegMask, logits: &[f32], bounds: [f64; 4], nx: f64, ny:
 }
 
 /// Rasterize an AI Remove spot's coverage mask `[0, 1]` over pixel rectangle `crop_box = [x0, y0, x1, y1)`.
-/// Used during inference to produce the binary hole mask for Big-LaMa.
+/// Used during inference to produce the binary hole mask for the AI inpainting model.
 pub fn rasterize_spot_mask(spot: &Spot, frame: &Frame, full_w: usize, full_h: usize, ppl: f64, crop_box: [usize; 4]) -> Vec<f32> {
     let cw = crop_box[2].saturating_sub(crop_box[0]);
     let ch = crop_box[3].saturating_sub(crop_box[1]);
@@ -640,7 +671,7 @@ pub fn rasterize_spot_mask(spot: &Spot, frame: &Frame, full_w: usize, full_h: us
     for y in 0..ch {
         for x in 0..cw {
             let (px, py) = ((crop_box[0] + x) as f32 + 0.5, (crop_box[1] + y) as f32 + 0.5);
-            let d = super::distance(&pts, px, py);
+            let d = segment_distance(&pts, px, py);
             if d <= outer {
                 out[y * cw + x] = 1.0;
             }
@@ -683,7 +714,7 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
         let Some(raw_logits) = seg.logits() else { return };
         let logits = dilate_seg_logits(&raw_logits, seg.side as usize);
         // Higher feather softens the sigmoid transition around the expanded mask edge.
-        let sharp = 4.0 - 3.0 * feather;
+        let sharp = 2.5 - 1.5 * feather;
         for y in y0..y1 {
             for x in x0..x1 {
                 let np = to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
@@ -703,7 +734,7 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
     }
 
     let to_out = ctx.frame.norm_to_out(ctx.full_w, ctx.full_h);
-    let (r, outer) = ai_brush_radii(spot, ctx.ppl);
+    let (solid, outer) = ai_brush_radii(spot, ctx.ppl);
     let pts: Vec<(f32, f32)> = spot
         .points
         .iter()
@@ -717,11 +748,11 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
     }
     for y in y0..y1 {
         for x in x0..x1 {
-            let d = super::distance(&pts, x as f32 + 0.5, y as f32 + 0.5);
-            let a = if d <= r {
+            let d = segment_distance(&pts, x as f32 + 0.5, y as f32 + 0.5);
+            let a = if d <= solid {
                 opacity
-            } else if outer > r {
-                (1.0 - super::smooth(r, outer, d)) * opacity
+            } else if outer > solid {
+                (1.0 - super::smooth(solid, outer, d)) * opacity
             } else {
                 0.0
             };
@@ -843,22 +874,55 @@ mod tests {
             let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None };
             apply_ai_spot(&mut img, &ctx, &spot, &patch);
 
-            // Everywhere inside `r` (even near the edge, e.g. d = 23 px) must be 100% replaced.
-            let near_edge = img.get(64 + 23, 64);
+            // Everywhere inside the solid brush outline (`r * (1 + 0.3*f)`) must be 100% replaced
+            // with zero original-pixel leak along the painted edge.
+            let (solid, outer) = super::ai_brush_radii(&spot, ppl);
+            let inside_solid = img.get(64 + (solid.floor() as usize).saturating_sub(1), 64);
             for c in 0..3 {
-                assert!((near_edge[c] - sky[c]).abs() < 1e-3, "feather={feather} leaked original inside r: {near_edge:?}");
+                assert!((inside_solid[c] - sky[c]).abs() < 1e-3, "feather={feather} leaked original inside solid edge: {inside_solid:?}");
             }
-            // Mid-feather band (d = 29 px, between r=25.6 and outer=25.6*(1+0.3*f)) must blend strictly between sign and sky.
-            let mid_band = img.get(64 + 28, 64);
-            assert!(mid_band[0] > sky[0] + 0.05 && mid_band[0] < sign[0] - 0.05, "feather={feather} did not feather outside r: {mid_band:?}");
+            // Mid-feather band strictly outside `solid` (`(solid + outer) / 2`) blends smoothly.
+            let mid_x = 64 + ((solid + outer) * 0.5).round() as usize;
+            let mid_band = img.get(mid_x, 64);
+            assert!(mid_band[0] > sky[0] + 0.05 && mid_band[0] < sign[0] - 0.05, "feather={feather} did not feather outside solid: {mid_band:?}");
             // Far outside outer radius must remain untouched.
-            assert_eq!(img.get(64 + 45, 64), sign);
+            assert_eq!(img.get(64 + (outer.ceil() as usize) + 6, 64), sign);
 
-            // Rasterized inference mask must cover out to the outer feather radius so Big-LaMa never sees unmasked object pixels there.
+            // Rasterized inference mask covers out to `outer` so the model never sees unmasked object pixels there.
             let mask = super::rasterize_spot_mask(&spot, &frame, w, h, ppl, [0, 0, w, h]);
-            assert_eq!(mask[64 * w + (64 + 28)], 1.0);
-            assert_eq!(mask[64 * w + (64 + 45)], 0.0);
+            assert_eq!(mask[64 * w + mid_x], 1.0);
+            assert_eq!(mask[64 * w + (64 + (outer.ceil() as usize) + 6)], 0.0);
         }
+    }
+
+    #[test]
+    fn dragged_brush_trajectory_has_zero_scallop_leak_between_points() {
+        let (w, h) = (128, 128);
+        let sky = [0.1, 0.3, 0.7];
+        let sign = [0.9, 0.8, 0.01];
+        let mut img = Rgb32f::filled(w, h, sign);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(w);
+        let patch = AiPatch { rect: [0.0, 0.0, 1.0, 1.0], width: 16, height: 16, data: vec![sky; 16 * 16] };
+        // Two stroke points spaced 32 px apart with r = 12.8 px: point-only distance would pinch inward
+        // at the midpoint (x = 64, y = 64 + 12) and leak original pixels along the trajectory edge.
+        let spot = Spot {
+            mode: SpotMode::AiRemove,
+            points: vec![Point::new(0.375, 0.5), Point::new(0.625, 0.5)],
+            size: 0.1, // r = 12.8 px, solid = 14.72 px at feather=50
+            feather: 50.0,
+            opacity: 100.0,
+            source_offset: None,
+            mask: None,
+        };
+        let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None };
+        apply_ai_spot(&mut img, &ctx, &spot, &patch);
+        let edge_mid = img.get(64, 64 + 13);
+        for c in 0..3 {
+            assert!((edge_mid[c] - sky[c]).abs() < 1e-3, "dragged trajectory scalloped/leaked at midpoint edge: {edge_mid:?}");
+        }
+        let mask = super::rasterize_spot_mask(&spot, &frame, w, h, ppl, [0, 0, w, h]);
+        assert_eq!(mask[(64 + 13) * w + 64], 1.0);
     }
 
     #[test]

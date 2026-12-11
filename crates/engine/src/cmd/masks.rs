@@ -955,9 +955,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     if !s.inpainter.installed() {
                         let dir_hint = s.inpainter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
                         return Err(crate::EngineError::ModelMissing {
-                            model: crate::AiModel::BigLama,
+                            model: crate::AiModel::Flux2Klein,
                             msg: format!(
-                                "{}. Download it (~195 MB, {}) or place big-lama.safetensors in {dir_hint}.",
+                                "{}. Place flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors (~3.96 GiB, {}) in {dir_hint}.",
                                 crate::inpaint::NOT_INSTALLED,
                                 crate::inpaint::LICENSE_NAME
                             ),
@@ -1021,9 +1021,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     if !s.inpainter.installed() {
                         let dir_hint = s.inpainter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
                         return Err(crate::EngineError::ModelMissing {
-                            model: crate::AiModel::BigLama,
+                            model: crate::AiModel::Flux2Klein,
                             msg: format!(
-                                "{}. Download it (~195 MB, {}) or place big-lama.safetensors in {dir_hint}.",
+                                "{}. Place flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors (~3.96 GiB, {}) in {dir_hint}.",
                                 crate::inpaint::NOT_INSTALLED,
                                 crate::inpaint::LICENSE_NAME
                             ),

@@ -216,12 +216,12 @@ pub fn default_sam3_dir() -> Option<PathBuf> {
     sam3_dir(std::env::var_os("LIGHTCRAFT_SAM3_DIR"), config_dir())
 }
 
-/// Where the AI Remove (Big-LaMa) model is kept: `$LIGHTCRAFT_INPAINT_DIR` if set, else `<config>/models/big-lama`.
+/// Where the AI Remove (FLUX.2-klein-4B FP8) model is kept: `$LIGHTCRAFT_INPAINT_DIR` if set, else `<config>/models/flux2-klein`.
 pub fn default_inpaint_dir() -> Option<PathBuf> {
     std::env::var_os("LIGHTCRAFT_INPAINT_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| config_dir().map(|d| d.join("models").join("big-lama")))
+        .or_else(|| config_dir().map(|d| d.join("models").join("flux2-klein")))
 }
 
 /// [`default_sam3_dir`] for a given override and config folder: a non-empty override wins.
@@ -241,7 +241,7 @@ impl Session {
         self
     }
 
-    /// Look for the Big-LaMa AI Remove model in [`default_inpaint_dir`], mirrors in
+    /// Look for the FLUX.2-klein-4B FP8 AI Remove model in [`default_inpaint_dir`], mirrors in
     /// `<config>/models/inpaint-mirrors.txt`, and device setting in `<config>/models/inpaint-settings.json`.
     pub fn with_default_inpaint_model(mut self) -> Self {
         self.inpainter.dir = default_inpaint_dir();

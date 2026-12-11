@@ -141,8 +141,8 @@ fn ai_masks(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     );
 }
 
-/// Where AI Remove (Big-LaMa) runs: the choice (`inpaint.settings {runOn}`), what device it ran on,
-/// last spot timing, model management, and `.lcinp` cache cleanup.
+/// Where AI Remove (FLUX.2-klein-4B FP8) runs: the choice (`inpaint.settings {runOn}`), what device
+/// it ran on, last spot timing, model management, and `.lcinp` cache cleanup.
 fn ai_remove(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if !lightcraft_engine::inpaint::Inpainter::AVAILABLE {
         return;
@@ -176,11 +176,11 @@ fn ai_remove(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         register(ui, "settings:aiRemoveTime", r.rect);
     });
     let status = if inp.installed() {
-        crate::i18n::tr("Installed (Big-LaMa)")
+        crate::i18n::tr("Installed (FLUX.2-klein-4B FP8)")
     } else if inp.download_status().running {
         crate::i18n::tr("Downloading…")
     } else {
-        crate::i18n::tr("Not installed (~195 MB)")
+        crate::i18n::tr("Not installed (~3.96 GB)")
     };
     row(ui, t, "Model", |ui| {
         let r = ui.label(RichText::new(status).color(t.text));
@@ -207,9 +207,9 @@ fn ai_remove(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui,
         t,
         crate::i18n::tr(if cfg!(target_os = "macos") {
-            "Automatic runs Big-LaMa on the Mac's graphics card. Choose CPU if AI Remove fails there."
+            "Automatic runs FLUX.2-klein-4B FP8 on the Mac's graphics card. Choose CPU if AI Remove fails there."
         } else {
-            "AI Remove runs Big-LaMa locally on the graphics card unless CPU is chosen or “Use the GPU for rendering” is off."
+            "AI Remove runs FLUX.2-klein-4B FP8 locally on the graphics card unless CPU is chosen or “Use the GPU for rendering” is off."
         }),
     );
 }

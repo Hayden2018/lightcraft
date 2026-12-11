@@ -286,8 +286,8 @@ pub enum Dialog {
         #[serde(default)]
         error: Option<String>,
     },
-    /// AI Remove needs the Big-LaMa model (~195 MB, Apache-2.0): offer to download, install from
-    /// file, or manage it.
+    /// AI Remove needs the FLUX.2-klein-4B FP8 model (~3.96 GiB, Apache-2.0): offer to download,
+    /// install from file, or manage it.
     InpaintModel {
         /// Why the download couldn't start (shown in the dialog).
         #[serde(default)]

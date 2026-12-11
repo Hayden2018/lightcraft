@@ -1,8 +1,8 @@
-//! Local AI object removal (inpainting): Big-LaMa model management, non-destructive `.lcinp`
-//! patch caching, background inference queue, and synchronous export generation.
+//! Local AI object removal (inpainting): FLUX.2-klein-4B FP8 model management, non-destructive
+//! `.lcinp` patch caching, background inference queue, and synchronous export generation.
 //!
 //! Nothing in LightCraft requires the model: without it, AI Remove reports
-//! [`crate::ErrorKind::ModelMissing`] with [`crate::AiModel::BigLama`], and every other feature
+//! [`crate::ErrorKind::ModelMissing`] with [`crate::AiModel::Flux2Klein`], and every other feature
 //! (including renders of photos with already-cached `.lcinp` patches) works normally.
 
 pub mod cache;
@@ -26,22 +26,24 @@ use crate::Session;
 use crate::activity::Cancel;
 use crate::media::{SourceLevel, SourceRef};
 
-/// Download size of the pinned Big-LaMa checkpoint (~195 MiB).
-pub const MODEL_BYTES: u64 = 204_342_884;
-/// SHA-256 of the pinned Big-LaMa checkpoint.
-pub const MODEL_SHA256: &str = "326ae1889b92d07c8819c35eaf561f8b290d057536eeb12524b72997f31005ec";
+/// Combined download size of the pinned FLUX.2-klein-4B FP8 model files (~3.96 GiB).
+pub const MODEL_BYTES: u64 = 4_070_624_520 + 168_120_878 + 15_729_104;
+/// Exact byte length of `flux-2-klein-4b-fp8.safetensors`.
+const TRANSFORMER_BYTES: u64 = 4_070_624_520;
+/// SHA-256 of `flux-2-klein-4b-fp8.safetensors`.
+pub const MODEL_SHA256: &str = "97ed34fe0567e436200f2faee3939b88f2b5d99f8af2a4dc16532c4245c0ccb6";
 /// Licence name shown before downloading.
-pub const LICENSE_NAME: &str = "Apache-2.0 (Big-LaMa)";
-pub const LICENSE_URL: &str = "https://github.com/advimman/lama/blob/main/LICENSE";
+pub const LICENSE_NAME: &str = "Apache-2.0 (FLUX.2-klein-4B)";
+pub const LICENSE_URL: &str = "https://huggingface.co/black-forest-labs/FLUX.2-klein-4b-fp8/blob/main/LICENSE";
 /// Prefix for missing-model errors (frontends match [`crate::ErrorKind::ModelMissing`]).
-pub const NOT_INSTALLED: &str = "The AI Remove model (Big-LaMa) is not installed";
+pub const NOT_INSTALLED: &str = "The AI Remove model (FLUX.2-klein-4B FP8) is not installed";
 /// Reported in `inpaint.model.status` → `backend.fallback` when CPU is selected in Settings.
 pub const CPU_CHOSEN: &str = "the CPU is chosen in Settings (AI Remove)";
 /// Number of patches kept in RAM.
 const IN_MEMORY: usize = 32;
 /// Maximum size accepted by `inpaint.model.install`.
 #[cfg(feature = "ai-inpaint")]
-const MAX_MODEL_BYTES: u64 = 512 << 20;
+const MAX_MODEL_BYTES: u64 = 6 << 30;
 
 /// Where AI Remove runs (Settings ▸ Performance ▸ AI Remove; `inpaint.settings {runOn}`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,7 +110,7 @@ impl ForRender {
         }
     }
 
-    /// Resolve all AI Remove patches for this render (instant for `Ready`, synchronous Big-LaMa build for `Make`).
+    /// Resolve all AI Remove patches for this render (instant for `Ready`, synchronous FLUX.2-klein build for `Make`).
     pub fn resolve(&self) -> Result<Arc<AiPatches>, String> {
         match self {
             Self::Ready(p) => Ok(p.clone()),
@@ -162,7 +164,7 @@ impl ExportRecipe {
 
 /// Session-owned AI Remove state.
 pub struct Inpainter {
-    /// Directory containing `big-lama.safetensors` (`<config>/models/big-lama` in desktop app).
+    /// Directory containing FLUX.2-klein model files (`<config>/models/flux2-klein` in desktop app).
     pub dir: Option<PathBuf>,
     /// Optional user mirror list (`<config>/models/inpaint-mirrors.txt`).
     pub mirrors_file: Option<PathBuf>,
@@ -211,7 +213,7 @@ impl Default for Inpainter {
 }
 
 impl Inpainter {
-    /// Whether this build includes local Big-LaMa inference.
+    /// Whether this build includes local FLUX.2-klein inference.
     pub const AVAILABLE: bool = cfg!(feature = "ai-inpaint");
 
     pub fn run_on(&self) -> RunOn {
@@ -310,16 +312,16 @@ impl Inpainter {
         false
     }
 
-    /// Stable model tag used in `.lcinp` cache keys (recomputed if the file size changes).
+    /// Stable model tag used in `.lcinp` cache keys (recomputed if the transformer file size changes).
     pub(crate) fn model_tag(&mut self) -> String {
-        let Some(dir) = &self.dir else { return "big-lama".into() };
+        let Some(dir) = &self.dir else { return "flux2-klein".into() };
         #[cfg(feature = "ai-inpaint")]
-        let file = dir.join(lightcraft_ai_inpaint::WEIGHTS_FILE);
+        let file = dir.join(lightcraft_ai_inpaint::TRANSFORMER_FILE);
         #[cfg(not(feature = "ai-inpaint"))]
-        let file = dir.join("big-lama.safetensors");
+        let file = dir.join("flux-2-klein-4b-fp8.safetensors");
         let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         if len == 0 {
-            return "big-lama".into();
+            return "flux2-klein".into();
         }
         if let Some((p, l, tag)) = &self.model_tag
             && p == &file
@@ -327,7 +329,7 @@ impl Inpainter {
         {
             return tag.clone();
         }
-        let tag = if len == MODEL_BYTES {
+        let tag = if len == TRANSFORMER_BYTES {
             MODEL_SHA256.to_string()
         } else {
             #[cfg(feature = "ai-inpaint")]
@@ -399,7 +401,7 @@ impl Session {
         if !p.develop.spots.iter().any(|sp| sp.mode == SpotMode::AiRemove) {
             return 0;
         }
-        let tag = self.inpainter.model_tag.as_ref().map_or("big-lama", |(_, _, t)| t.as_str());
+        let tag = self.inpainter.model_tag.as_ref().map_or("flux2-klein", |(_, _, t)| t.as_str());
         let mut h = Hasher128::new();
         let mut any = false;
         for (i, sp) in p.develop.spots.iter().enumerate() {
@@ -503,7 +505,7 @@ impl Session {
         self.inpainter.failed.clear();
     }
 
-    /// Start downloading Big-LaMa (`big-lama.safetensors`) in the background after user consent.
+    /// Start downloading FLUX.2-klein-4B FP8 model files in the background after user consent.
     pub fn inpaint_start_download(&mut self) -> Result<bool, String> {
         #[cfg(not(feature = "ai-inpaint"))]
         {
@@ -520,17 +522,18 @@ impl Session {
                 return Err("no download mirror is configured for the AI Remove model".into());
             }
             self.inpainter.download.start(
-                lightcraft_ai_inpaint::fetch::BIG_LAMA_FILES,
+                lightcraft_ai_inpaint::fetch::FLUX2_KLEIN_FILES,
                 mirrors,
                 dir,
                 lightcraft_ai_inpaint::fetch::options(),
                 &self.activity,
-                "Downloading AI Remove model (Big-LaMa)",
+                "Downloading AI Remove model (FLUX.2-klein-4B FP8)",
             )
         }
     }
 
-    /// Install a local Big-LaMa `.safetensors` file after verifying its tensors fold cleanly.
+    /// Install a local FLUX.2-klein `.safetensors` file (transformer, VAE, or prompt embedding)
+    /// after verifying its safetensors header without reading all 4 GB into memory.
     pub fn inpaint_install_file(&mut self, src: &Path) -> Result<String, String> {
         #[cfg(not(feature = "ai-inpaint"))]
         {
@@ -542,14 +545,12 @@ impl Session {
             let dir = self.inpainter.dir.clone().ok_or("no folder is configured for the AI Remove model")?;
             let meta = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
             if meta.len() == 0 || meta.len() > MAX_MODEL_BYTES {
-                return Err(format!("{} is not a valid Big-LaMa weights file (size {} B)", src.display(), meta.len()));
+                return Err(format!("{} is not a valid FLUX.2-klein weights file (size {} B)", src.display(), meta.len()));
             }
-            // Validate every tensor shape & fold all BatchNorms before installing.
-            let weights = lightcraft_ai_inpaint::Weights::open(src).map_err(|e| e.to_string())?;
-            let _ = lightcraft_ai_inpaint::FoldedLama::from_weights(&weights).map_err(|e| format!("not a Big-LaMa model: {e}"))?;
+            let target_name = lightcraft_ai_inpaint::classify_model_file(src).map_err(|e| format!("not a FLUX.2-klein model file: {e}"))?;
             let sha = lightcraft_ai_inpaint::sha256_file(src).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let dst = dir.join(lightcraft_ai_inpaint::WEIGHTS_FILE);
+            let dst = dir.join(target_name);
             let tmp = dir.join(format!("installing-{}.tmp", std::process::id()));
             std::fs::copy(src, &tmp).map_err(|e| e.to_string())?;
             if let Err(e) = std::fs::rename(&tmp, &dst) {
@@ -562,19 +563,22 @@ impl Session {
         }
     }
 
-    /// Remove the installed Big-LaMa model file (existing `.lcinp` patches stay cached).
+    /// Remove the installed FLUX.2-klein model files (existing `.lcinp` patches stay cached).
     pub fn inpaint_remove_model(&mut self) -> Result<bool, String> {
         let Some(dir) = &self.inpainter.dir else { return Ok(false) };
-        #[cfg(feature = "ai-inpaint")]
-        let file = dir.join(lightcraft_ai_inpaint::WEIGHTS_FILE);
-        #[cfg(not(feature = "ai-inpaint"))]
-        let file = dir.join("big-lama.safetensors");
-        if !file.is_file() {
-            return Ok(false);
+        let names = ["flux-2-klein-4b-fp8.safetensors", "vae.safetensors", "remove_and_fill.safetensors"];
+        let mut removed = false;
+        for name in names {
+            let file = dir.join(name);
+            if file.is_file() {
+                std::fs::remove_file(&file).map_err(|e| e.to_string())?;
+                removed = true;
+            }
         }
-        std::fs::remove_file(&file).map_err(|e| e.to_string())?;
-        self.inpainter.model_tag = None;
-        Ok(true)
+        if removed {
+            self.inpainter.model_tag = None;
+        }
+        Ok(removed)
     }
 
     /// Ensure an AI Remove spot's patch is built: in background mode queues it on the worker;
@@ -586,8 +590,10 @@ impl Session {
         if !self.inpainter.installed() {
             let dir_hint = self.inpainter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
             return Err(crate::EngineError::ModelMissing {
-                model: crate::AiModel::BigLama,
-                msg: format!("{NOT_INSTALLED}. Download it (~195 MB, {LICENSE_NAME}) or place big-lama.safetensors in {dir_hint}."),
+                model: crate::AiModel::Flux2Klein,
+                msg: format!(
+                    "{NOT_INSTALLED}. Place flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors (~3.96 GiB, {LICENSE_NAME}) in {dir_hint}."
+                ),
             });
         }
         #[cfg(feature = "ai-inpaint")]
@@ -730,7 +736,7 @@ mod tests {
 
     fn demo_session(dir: &std::path::Path) -> (Session, lightcraft_catalog::PhotoId) {
         let mut s = Session::new();
-        s.inpainter.dir = Some(dir.join("big-lama"));
+        s.inpainter.dir = Some(dir.join("flux2-klein"));
         s.inpainter.settings_file = Some(dir.join("inpaint-settings.json"));
         let id = s.catalog.alloc_photo_id();
         s.catalog
@@ -764,16 +770,16 @@ mod tests {
         assert!(s.execute("inpaint.model.download", &json!({})).is_err());
         assert!(s.execute("inpaint.model.install", &json!({"path": "nope.safetensors"})).is_err());
 
-        // Missing model returns typed ModelMissing(BigLama) and leaves photo unchanged
+        // Missing model returns typed ModelMissing(Flux2Klein) and leaves photo unchanged
         let err = s.execute("spot.aiRemove", &json!({"points": [[0.5, 0.5]]})).unwrap_err();
         if super::Inpainter::AVAILABLE {
-            assert_eq!(err.kind(), ErrorKind::ModelMissing(AiModel::BigLama));
+            assert_eq!(err.kind(), ErrorKind::ModelMissing(AiModel::Flux2Klein));
         }
         assert!(s.develop_of(id).unwrap().spots.is_empty());
 
         let err2 = s.execute("spot.add", &json!({"mode": "airemove", "points": [[0.5, 0.5]]})).unwrap_err();
         if super::Inpainter::AVAILABLE {
-            assert_eq!(err2.kind(), ErrorKind::ModelMissing(AiModel::BigLama));
+            assert_eq!(err2.kind(), ErrorKind::ModelMissing(AiModel::Flux2Klein));
         }
         assert!(s.develop_of(id).unwrap().spots.is_empty());
     }

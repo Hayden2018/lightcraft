@@ -256,7 +256,7 @@ pub struct UiState {
     /// A SAM 3 download was started from the app (to report its end once).
     #[serde(skip)]
     pub sam_downloading: bool,
-    /// A Big-LaMa (AI Remove) model download was started from the app (to report its end once).
+    /// A FLUX.2-klein (AI Remove) model download was started from the app (to report its end once).
     #[serde(skip)]
     pub inpaint_downloading: bool,
     /// When to start the zoomed-in detail pass of an AI mask (app time) and which mask: set by

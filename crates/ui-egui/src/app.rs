@@ -403,7 +403,7 @@ impl LightcraftApp {
                 // no detector yet: offer it (its terms first) instead of only saying so
                 if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
-                } else if lightcraft_engine::inpaint::Inpainter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::BigLama) {
+                } else if lightcraft_engine::inpaint::Inpainter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::Flux2Klein) {
                     self.offer_inpaint_download();
                 }
             }
@@ -760,7 +760,7 @@ impl LightcraftApp {
         let e = e.into();
         if lightcraft_engine::segment::Segmenter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::Sam3) {
             self.offer_sam_download(then);
-        } else if lightcraft_engine::inpaint::Inpainter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::BigLama) {
+        } else if lightcraft_engine::inpaint::Inpainter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::Flux2Klein) {
             self.offer_inpaint_download();
         } else {
             self.toast_error(ctx, e.message);
@@ -774,7 +774,7 @@ impl LightcraftApp {
         }
     }
 
-    /// Open the dialog offering the Big-LaMa (AI Remove) model download (never downloads by itself).
+    /// Open the dialog offering the FLUX.2-klein (AI Remove) model setup (never downloads by itself).
     pub fn offer_inpaint_download(&mut self) {
         if self.ui.dialog.is_none() || matches!(self.ui.dialog, Some(state::Dialog::InpaintModel { .. })) {
             self.ui.dialog = Some(state::Dialog::InpaintModel { error: None });
@@ -956,14 +956,14 @@ pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::Download
     }
 }
 
-/// What to say when a Big-LaMa (AI Remove) download ended while its dialog was closed.
+/// What to say when a FLUX.2-klein (AI Remove) download ended while its dialog was closed.
 pub(crate) fn inpaint_download_ended(download: &lightcraft_engine::inpaint::DownloadStatus) -> Option<(String, bool)> {
     match &download.error {
         Some(_) if download.cancelled => {
             Some((crate::i18n::tr("AI Remove model download stopped: it resumes where it left off next time.").to_string(), false))
         }
         Some(e) => Some((crate::i18n::tr_format!("The AI Remove model download failed: {e}", e = e), true)),
-        None if download.finished => Some((crate::i18n::tr("The AI Remove model (Big-LaMa) is installed and ready.").to_string(), false)),
+        None if download.finished => Some((crate::i18n::tr("The AI Remove model (FLUX.2-klein-4B FP8) is installed and ready.").to_string(), false)),
         None => None,
     }
 }

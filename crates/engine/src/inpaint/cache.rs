@@ -15,7 +15,7 @@ use lightcraft_preview::Hasher128;
 /// Subfolder inside the library directory holding cached AI removal patches.
 pub const DIR: &str = "inpaint";
 /// Cache algorithm/format version; bump to invalidate cached patches cleanly.
-const VERSION: &str = "ai-inpaint-2";
+const VERSION: &str = "ai-inpaint-4";
 const MAGIC: &[u8; 8] = b"LCINP1\0\0";
 /// Header length in bytes: magic(8) + key(8) + w(8) + h(8) + rect(32) + body_len(8) + checksum(8).
 const HEADER_LEN: usize = 80;

@@ -45,7 +45,7 @@ fn inpaint_download(ui: &mut egui::Ui, d: &lightcraft_engine::inpaint::DownloadS
     cancel
 }
 
-/// No Big-LaMa model, no download running and nowhere to download it from: manual install only.
+/// No FLUX.2-klein model, no download running and nowhere to download it from: manual install only.
 pub(super) fn inpaint_by_hand(inp: &lightcraft_engine::inpaint::Inpainter) -> bool {
     !inp.installed() && !inp.download_status().running && inp.mirrors().is_empty()
 }
@@ -77,8 +77,8 @@ pub(crate) fn show_inpaint_model_folder(app: &mut LightcraftApp) -> Result<serde
     Ok(json!({"path": path}))
 }
 
-/// The AI Remove (Big-LaMa) model dialog: what the model is, its size and Apache-2.0 licence,
-/// download progress, install-from-file, and remove controls.
+/// The AI Remove (FLUX.2-klein-4B FP8) model dialog: what the model is, its size and Apache-2.0
+/// licence, download progress, install-from-file, and remove controls.
 pub(super) fn inpaint_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, error: Option<&str>) {
     use lightcraft_engine::inpaint::{LICENSE_NAME, LICENSE_URL, MODEL_BYTES};
     let t = Tokens::get(ui.ctx());
@@ -86,7 +86,7 @@ pub(super) fn inpaint_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, err
     let d = inp.download_status();
     let dir = inp.dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     if inp.installed() {
-        ui.label(crate::i18n::tr("The AI Remove model (Big-LaMa) is installed and ready."));
+        ui.label(crate::i18n::tr("The AI Remove model (FLUX.2-klein-4B FP8) is installed and ready."));
         if !dir.is_empty() {
             ui.label(egui::RichText::new(format!("{} {dir}", crate::i18n::tr("Saved in"))).color(t.text_dim));
         }
@@ -108,11 +108,11 @@ pub(super) fn inpaint_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, err
         ui.label(egui::RichText::new(crate::i18n::tr("Removing the model frees disk space while keeping cached edits intact.")).color(t.text_dim));
         return;
     }
-    let mb = MODEL_BYTES as f64 / (1024.0 * 1024.0);
+    let gib = MODEL_BYTES as f64 / (1024.0 * 1024.0 * 1024.0);
     ui.label(crate::i18n::tr(
-        "AI Remove uses Big-LaMa, an open-source local inpainting model. It runs on your computer and everything else in LightCraft works without it.",
+        "AI Remove uses FLUX.2-klein-4B FP8, an open-source 4-step distilled local inpainting model. It runs on your computer and everything else in LightCraft works without it.",
     ));
-    ui.label(format!("{} {:.0} MB, {} {dir}", crate::i18n::tr("A one-time download of about"), mb, crate::i18n::tr("saved in")));
+    ui.label(format!("{} {:.2} GB, {} {dir}", crate::i18n::tr("Model files total about"), gib, crate::i18n::tr("saved in")));
     ui.label(
         egui::RichText::new(format!(
             "{} {LICENSE_NAME} — {}",
@@ -121,7 +121,7 @@ pub(super) fn inpaint_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, err
         ))
         .color(t.text_label),
     );
-    if inpaint_link(ui, "link:inpaintLicense", "Read the Big-LaMa License", LICENSE_URL) {
+    if inpaint_link(ui, "link:inpaintLicense", "Read the FLUX.2-klein License", LICENSE_URL) {
         let _ = crate::links::open(app, LICENSE_URL);
     }
     if d.running {
@@ -134,7 +134,7 @@ pub(super) fn inpaint_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, err
     if app.session.inpainter.mirrors().is_empty() {
         ui.label(
             egui::RichText::new(crate::i18n::tr(
-                "No download mirror is configured in this build. Install a local big-lama.safetensors file or place it in the folder above.",
+                "Place flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors in the folder above, or install them via Install from File….",
             ))
             .color(t.text_dim),
         );
@@ -146,7 +146,14 @@ pub(super) fn inpaint_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, err
             && let Some(path) = app.services.pick_inpaint_model.as_mut().and_then(|f| f().into_iter().next())
         {
             match app.run("inpaint.model.install", json!({"path": path, "acknowledged": true})) {
-                Ok(_) => app.toast(ui.ctx(), crate::i18n::tr("The AI Remove model (Big-LaMa) is installed and ready.")),
+                Ok(_) => app.toast(
+                    ui.ctx(),
+                    if app.session.inpainter.installed() {
+                        crate::i18n::tr("The AI Remove model (FLUX.2-klein-4B FP8) is installed and ready.")
+                    } else {
+                        crate::i18n::tr("Model file installed. Install the remaining FLUX.2-klein files to finish setup.")
+                    },
+                ),
                 Err(e) => app.toast_error(ui.ctx(), e),
             }
         }

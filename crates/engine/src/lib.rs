@@ -410,7 +410,7 @@ pub struct Session {
     pub active_mask: Option<u32>,
     /// AI masks (SAM 3): the model and the last photo prepared for it.
     pub segmenter: segment::Segmenter,
-    /// Local AI Remove (Big-LaMa): model, `.lcinp` cache, and background worker.
+    /// Local AI Remove (FLUX.2-klein-4B FP8): model, `.lcinp` cache, and background worker.
     pub inpainter: inpaint::Inpainter,
     /// Selected spot (Remove panel), by index into the active photo's spots.
     pub active_spot: Option<usize>,

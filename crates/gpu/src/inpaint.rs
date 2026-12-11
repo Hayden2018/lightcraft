@@ -1,4 +1,5 @@
-//! Big-LaMa (`FFCResNetGenerator`) on the GPU via `wgpu` WGSL compute kernels.
+//! FLUX.2-klein-4B FP8 (`Flux2Transformer2DModel` + `AutoencoderKLFlux2`) on the GPU via `wgpu`
+//! WGSL compute kernels.
 //!
 //! Implements [`lightcraft_ai_inpaint::InpaintAccel`] on Windows DX12, Linux Vulkan, and macOS
 //! Metal with its own `wgpu::Device`, crash sentinel (`backend::with_init_marker`), shutdown gate
@@ -10,36 +11,49 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
-use lightcraft_ai_inpaint::{FoldedConv, FoldedConvTranspose, FoldedFfc, FoldedLama, InpaintAccel, LamaConfig};
+use lightcraft_ai_inpaint::transformer::{build_rope_tables, timestep_embedding};
+use lightcraft_ai_inpaint::{
+    Conv2dW, DoubleBlockW, F32Linear, Flux2Config, Flux2Weights, Fp8Linear, GroupNormW, InpaintAccel, LinearBiasW, SingleBlockW, VaeAttnW,
+    VaeResnetW, VaeWeights,
+};
 use wgpu::util::DeviceExt;
 
-/// Longest wait for one GPU inpaint pass before giving up on the device.
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest wait for one GPU readback before giving up on the device.
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Flush staging uploads every ~256 MiB so DX12 staging memory stays bounded during 4 GB model load.
+const UPLOAD_FLUSH_BYTES: u64 = 256 << 20;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Device singleton
+// Device singleton & shader compilation
 
 struct Dev {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
     limits: wgpu::Limits,
-    conv_layout: wgpu::BindGroupLayout,
-    conv_pl: wgpu::PipelineLayout,
-    conv_t_layout: wgpu::BindGroupLayout,
-    conv_t_pl: wgpu::PipelineLayout,
-    fft_layout: wgpu::BindGroupLayout,
+    matmul_layout: wgpu::BindGroupLayout,
+    matmul_fp8: wgpu::ComputePipeline,
+    matmul_f32: wgpu::ComputePipeline,
+    attn_layout: wgpu::BindGroupLayout,
+    attn_pl: wgpu::PipelineLayout,
+    attn_pipes: Mutex<HashMap<u32, wgpu::ComputePipeline>>,
     ops_layout: wgpu::BindGroupLayout,
-    conv_pipes: Mutex<HashMap<(u32, u32, u32), wgpu::ComputePipeline>>,
-    conv_t_pipes: Mutex<HashMap<(u32, u32, u32), wgpu::ComputePipeline>>,
-    fft_rfft_rows: wgpu::ComputePipeline,
-    fft_rfft_cols: wgpu::ComputePipeline,
-    fft_irfft_cols: wgpu::ComputePipeline,
-    fft_irfft_rows_add: wgpu::ComputePipeline,
-    op_chw4_to_nhwc4: wgpu::ComputePipeline,
-    op_nhwc4_to_chw3: wgpu::ComputePipeline,
-    op_concat_nhwc: wgpu::ComputePipeline,
-    dummy: wgpu::Buffer,
+    op_layernorm_mod: wgpu::ComputePipeline,
+    op_qkv_norm_rope: wgpu::ComputePipeline,
+    op_swiglu: wgpu::ComputePipeline,
+    op_copy_2d: wgpu::ComputePipeline,
+    vae_conv_layout: wgpu::BindGroupLayout,
+    vae_conv: wgpu::ComputePipeline,
+    vae_ops_layout: wgpu::BindGroupLayout,
+    vae_gn_silu: wgpu::ComputePipeline,
+    vae_upsample: wgpu::ComputePipeline,
+    vae_chw3_to_nhwc4: wgpu::ComputePipeline,
+    vae_nhwc3_to_chw3: wgpu::ComputePipeline,
+    vae_patchify: wgpu::ComputePipeline,
+    vae_unpatchify: wgpu::ComputePipeline,
+    dummy_ro: wgpu::Buffer,
+    dummy_rw: wgpu::Buffer,
 }
 
 static DEV: OnceLock<Result<Dev, String>> = OnceLock::new();
@@ -73,6 +87,12 @@ fn dev() -> Result<&'static Dev, String> {
     DEV.get_or_init(create_device).as_ref().map_err(Clone::clone)
 }
 
+/// Adapter name and backend for Settings / logs.
+pub fn adapter() -> Result<String, String> {
+    let d = dev()?;
+    Ok(format!("{} ({:?})", d.info.name, d.info.backend))
+}
+
 fn create_device() -> Result<Dev, String> {
     let Some(backends) = crate::backend::compute_backends() else {
         return Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into());
@@ -103,16 +123,126 @@ fn make_pipeline_from(
         layout: Some(pl),
         module,
         entry_point: Some(entry_point),
-        // Every kernel writes all live workgroup memory elements before reading them; skipping
-        // zero-init prevents DX12 FXC /O3 from unrolling 2048-element zero loops (~55 s stall).
+        // Every kernel writes all live workgroup memory elements before barriers; skipping
+        // zero-init prevents DX12 FXC /O3 from unrolling zero loops (~55 s compile stall).
         compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
         cache: None,
     })
 }
 
-fn make_pipeline(device: &wgpu::Device, pl: &wgpu::PipelineLayout, label: &str, source: &str, entry_point: &str) -> wgpu::ComputePipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
-    make_pipeline_from(device, pl, label, &module, entry_point)
+fn preprocess_ifdef(src: &str, active: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut keep = true;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(tag) = trimmed.strip_prefix("// #if ") {
+            keep = tag.trim() == active;
+        } else if trimmed == "// #endif" {
+            keep = true;
+        } else if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn matmul_source(fp8: bool) -> String {
+    let raw = include_str!("wgsl/flux2_matmul.wgsl");
+    let tag = if fp8 { "fp8" } else { "f32" };
+    let weight_ty = if fp8 { "u32" } else { "vec4<f32>" };
+    preprocess_ifdef(raw, tag).replace("{{WEIGHT}}", weight_ty)
+}
+
+struct AttnCfg {
+    wg_size: u32,
+    d4: u32,
+    lanes: u32,
+    kb: u32,
+    split_kv: bool,
+}
+
+fn attn_cfg_for_head_dim(head_dim: u32) -> Result<AttnCfg, String> {
+    if head_dim == 0 || !head_dim.is_multiple_of(4) {
+        return Err(format!("unsupported attention head_dim {head_dim}"));
+    }
+    let d4 = head_dim / 4;
+    let cfg = match head_dim {
+        32 | 64 | 128 => AttnCfg { wg_size: 128, d4, lanes: 2, kb: 8, split_kv: true },
+        256 => AttnCfg { wg_size: 128, d4, lanes: 16, kb: 4, split_kv: false },
+        512 => AttnCfg { wg_size: 128, d4, lanes: 32, kb: 4, split_kv: false },
+        _ => return Err(format!("unsupported attention head_dim {head_dim}")),
+    };
+    if !cfg.d4.is_multiple_of(cfg.lanes) {
+        return Err(format!("invalid attention tiling for head_dim {head_dim}"));
+    }
+    Ok(cfg)
+}
+
+fn attn_source(head_dim: u32) -> Result<String, String> {
+    use std::fmt::Write;
+    let cfg = attn_cfg_for_head_dim(head_dim)?;
+    let e4 = cfg.d4 / cfg.lanes;
+    let raw = preprocess_ifdef(include_str!("wgsl/flux2_attn.wgsl"), if cfg.split_kv { "split_kv" } else { "shared_kv" });
+
+    let mut decl_qo = String::new();
+    let mut load_q = String::new();
+    let mut rescale_o = String::new();
+    let mut store_o = String::new();
+    let mut dot_split = String::new();
+    let mut dot_shared = String::new();
+    let mut acc_split = String::new();
+    let mut acc_shared = String::new();
+
+    for e in 0..e4 {
+        let _ = writeln!(decl_qo, "    var q{e} = vec4<f32>(0.0); var o{e} = vec4<f32>(0.0);");
+        let _ = writeln!(load_q, "        q{e} = q_buf[qa + {e}u];");
+        let _ = writeln!(rescale_o, "        o{e} *= fix;");
+        let _ = writeln!(store_o, "        o_buf[oa + {e}u] = o{e} * inv_l;");
+        if e == 0 {
+            let _ = writeln!(dot_split, "            var d = dot(q0, Ks[kb]);");
+            let _ = writeln!(dot_shared, "            var d = dot(q0, kv[kb]);");
+        } else {
+            let _ = writeln!(dot_split, "            d += dot(q{e}, Ks[kb + {e}u]);");
+            let _ = writeln!(dot_shared, "            d += dot(q{e}, kv[kb + {e}u]);");
+        }
+        let _ = writeln!(acc_split, "            o{e} = fma(vw, Vs[vb + {e}u], o{e});");
+        let _ = writeln!(acc_shared, "            o{e} = fma(vw, kv[vb + {e}u], o{e});");
+    }
+
+    Ok(raw
+        .replace("{{WG_SIZE}}", &cfg.wg_size.to_string())
+        .replace("{{D4}}", &cfg.d4.to_string())
+        .replace("{{LANES}}", &cfg.lanes.to_string())
+        .replace("{{KB}}", &cfg.kb.to_string())
+        .replace("{{DECL_QO}}", &decl_qo)
+        .replace("{{LOAD_Q}}", &load_q)
+        .replace("{{RESCALE_O}}", &rescale_o)
+        .replace("{{STORE_O}}", &store_o)
+        .replace("{{DOT_LOOP_SPLIT}}", &dot_split)
+        .replace("{{ACC_LOOP_SPLIT}}", &acc_split)
+        .replace("{{DOT_LOOP_SHARED}}", &dot_shared)
+        .replace("{{ACC_LOOP_SHARED}}", &acc_shared))
+}
+
+impl Dev {
+    fn attn_pipeline(&self, head_dim: u32) -> Result<wgpu::ComputePipeline, String> {
+        let mut cache = self.attn_pipes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(p) = cache.get(&head_dim) {
+            return Ok(p.clone());
+        }
+        let src = attn_source(head_dim)?;
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("flux2_attn"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let pipe = make_pipeline_from(&self.device, &self.attn_pl, &format!("flux2_attn_d{head_dim}"), &module, "main");
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(format!("flux2_attn(d={head_dim}) shader failed: {err}"));
+        }
+        cache.insert(head_dim, pipe.clone());
+        Ok(pipe)
+    }
 }
 
 fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
@@ -132,10 +262,10 @@ fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
         || limits.max_compute_workgroup_size_x < 256
         || limits.max_compute_workgroup_storage_size < 16 * 1024
     {
-        return Err(format!("{} is too limited for the AI Remove kernels", info.name));
+        return Err(format!("{} is too limited for the FLUX.2-klein kernels", info.name));
     }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("lightcraft-inpaint"),
+        label: Some("lightcraft-flux2-inpaint"),
         required_limits: limits.clone(),
         ..Default::default()
     }))
@@ -153,27 +283,8 @@ fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     use wgpu::BufferBindingType::{Storage, Uniform};
 
-    let conv_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("lama_conv"),
-        entries: &[
-            bgl_entry(0, Uniform),
-            bgl_entry(1, Storage { read_only: true }),
-            bgl_entry(2, Storage { read_only: true }),
-            bgl_entry(3, Storage { read_only: true }),
-            bgl_entry(4, Storage { read_only: true }),
-            bgl_entry(5, Storage { read_only: true }),
-            bgl_entry(6, Storage { read_only: true }),
-            bgl_entry(7, Storage { read_only: false }),
-        ],
-    });
-    let conv_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("lama_conv_pl"),
-        bind_group_layouts: &[Some(&conv_layout)],
-        immediate_size: 0,
-    });
-
-    let conv_t_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("lama_conv_t"),
+    let matmul_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("flux2_matmul"),
         entries: &[
             bgl_entry(0, Uniform),
             bgl_entry(1, Storage { read_only: true }),
@@ -182,66 +293,128 @@ fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
             bgl_entry(4, Storage { read_only: false }),
         ],
     });
-    let conv_t_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("lama_conv_t_pl"),
-        bind_group_layouts: &[Some(&conv_t_layout)],
+    let matmul_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("flux2_matmul_pl"),
+        bind_group_layouts: &[Some(&matmul_layout)],
         immediate_size: 0,
     });
 
-    let fft_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("lama_fft"),
+    let attn_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("flux2_attn"),
         entries: &[
             bgl_entry(0, Uniform),
             bgl_entry(1, Storage { read_only: true }),
             bgl_entry(2, Storage { read_only: true }),
-            bgl_entry(3, Storage { read_only: false }),
+            bgl_entry(3, Storage { read_only: true }),
+            bgl_entry(4, Storage { read_only: false }),
         ],
     });
-    let fft_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("lama_fft_pl"),
-        bind_group_layouts: &[Some(&fft_layout)],
+    let attn_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("flux2_attn_pl"),
+        bind_group_layouts: &[Some(&attn_layout)],
         immediate_size: 0,
     });
 
     let ops_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("lama_ops"),
+        label: Some("flux2_ops"),
         entries: &[
             bgl_entry(0, Uniform),
             bgl_entry(1, Storage { read_only: true }),
             bgl_entry(2, Storage { read_only: true }),
-            bgl_entry(3, Storage { read_only: false }),
+            bgl_entry(3, Storage { read_only: true }),
+            bgl_entry(4, Storage { read_only: true }),
+            bgl_entry(5, Storage { read_only: false }),
+            bgl_entry(6, Storage { read_only: false }),
+            bgl_entry(7, Storage { read_only: false }),
         ],
     });
     let ops_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("lama_ops_pl"),
+        label: Some("flux2_ops_pl"),
         bind_group_layouts: &[Some(&ops_layout)],
         immediate_size: 0,
     });
 
-    let fft_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("lama_fft"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("wgsl/lama_fft.wgsl").into()),
+    let vae_conv_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("flux2_vae_conv"),
+        entries: &[
+            bgl_entry(0, Uniform),
+            bgl_entry(1, Storage { read_only: true }),
+            bgl_entry(2, Storage { read_only: true }),
+            bgl_entry(3, Storage { read_only: true }),
+            bgl_entry(4, Storage { read_only: false }),
+        ],
+    });
+    let vae_conv_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("flux2_vae_conv_pl"),
+        bind_group_layouts: &[Some(&vae_conv_layout)],
+        immediate_size: 0,
+    });
+
+    let vae_ops_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("flux2_vae_ops"),
+        entries: &[
+            bgl_entry(0, Uniform),
+            bgl_entry(1, Storage { read_only: true }),
+            bgl_entry(2, Storage { read_only: true }),
+            bgl_entry(3, Storage { read_only: true }),
+            bgl_entry(4, Storage { read_only: false }),
+        ],
+    });
+    let vae_ops_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("flux2_vae_ops_pl"),
+        bind_group_layouts: &[Some(&vae_ops_layout)],
+        immediate_size: 0,
+    });
+
+    let mm_fp8_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("flux2_matmul_fp8"),
+        source: wgpu::ShaderSource::Wgsl(matmul_source(true).into()),
+    });
+    let mm_f32_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("flux2_matmul_f32"),
+        source: wgpu::ShaderSource::Wgsl(matmul_source(false).into()),
     });
     let ops_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("lama_ops"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("wgsl/lama_ops.wgsl").into()),
+        label: Some("flux2_ops"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("wgsl/flux2_ops.wgsl").into()),
     });
-    let fft_rfft_rows = make_pipeline_from(&device, &fft_pl, "lama_rfft_rows", &fft_mod, "rfft_rows");
-    let fft_rfft_cols = make_pipeline_from(&device, &fft_pl, "lama_rfft_cols", &fft_mod, "rfft_cols");
-    let fft_irfft_cols = make_pipeline_from(&device, &fft_pl, "lama_irfft_cols", &fft_mod, "irfft_cols");
-    let fft_irfft_rows_add = make_pipeline_from(&device, &fft_pl, "lama_irfft_rows_add", &fft_mod, "irfft_rows_add");
-    let op_chw4_to_nhwc4 = make_pipeline_from(&device, &ops_pl, "lama_chw4_to_nhwc4", &ops_mod, "chw4_to_nhwc4");
-    let op_nhwc4_to_chw3 = make_pipeline_from(&device, &ops_pl, "lama_nhwc4_to_chw3", &ops_mod, "nhwc4_to_chw3");
-    let op_concat_nhwc = make_pipeline_from(&device, &ops_pl, "lama_concat_nhwc", &ops_mod, "concat_nhwc");
+    let vae_conv_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("flux2_vae"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("wgsl/flux2_vae.wgsl").into()),
+    });
+    let vae_ops_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("flux2_vae_ops"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("wgsl/flux2_vae_ops.wgsl").into()),
+    });
+
+    let matmul_fp8 = make_pipeline_from(&device, &matmul_pl, "flux2_matmul_fp8", &mm_fp8_mod, "main");
+    let matmul_f32 = make_pipeline_from(&device, &matmul_pl, "flux2_matmul_f32", &mm_f32_mod, "main");
+    let op_layernorm_mod = make_pipeline_from(&device, &ops_pl, "flux2_layernorm_mod", &ops_mod, "layernorm_mod");
+    let op_qkv_norm_rope = make_pipeline_from(&device, &ops_pl, "flux2_qkv_norm_rope", &ops_mod, "qkv_norm_rope_pack");
+    let op_swiglu = make_pipeline_from(&device, &ops_pl, "flux2_swiglu", &ops_mod, "swiglu");
+    let op_copy_2d = make_pipeline_from(&device, &ops_pl, "flux2_copy_2d", &ops_mod, "copy_2d");
+    let vae_conv = make_pipeline_from(&device, &vae_conv_pl, "flux2_vae_conv2d", &vae_conv_mod, "vae_conv2d");
+    let vae_gn_silu = make_pipeline_from(&device, &vae_ops_pl, "flux2_vae_gn_silu", &vae_ops_mod, "group_norm_silu");
+    let vae_upsample = make_pipeline_from(&device, &vae_ops_pl, "flux2_vae_upsample", &vae_ops_mod, "upsample_nearest2x");
+    let vae_chw3_to_nhwc4 = make_pipeline_from(&device, &vae_ops_pl, "flux2_vae_chw3_to_nhwc4", &vae_ops_mod, "chw3_to_nhwc4");
+    let vae_nhwc3_to_chw3 = make_pipeline_from(&device, &vae_ops_pl, "flux2_vae_nhwc3_to_chw3", &vae_ops_mod, "nhwc3_to_chw3_post");
+    let vae_patchify = make_pipeline_from(&device, &vae_ops_pl, "flux2_vae_patchify", &vae_ops_mod, "patchify_bn_norm");
+    let vae_unpatchify = make_pipeline_from(&device, &vae_ops_pl, "flux2_vae_unpatchify", &vae_ops_mod, "unpatchify_bn_denorm");
 
     if let Some(err) = pollster::block_on(scope.pop()) {
         return Err(format!("{}: shader compilation failed ({err})", info.name));
     }
 
-    let dummy = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("lama_dummy"),
+    let dummy_ro = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("flux2_dummy_ro"),
         contents: bytemuck::cast_slice(&[0.0f32; 4]),
         usage: wgpu::BufferUsages::STORAGE,
+    });
+    let dummy_rw = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("flux2_dummy_rw"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
     });
 
     log::info!("gpu (inpaint): {} ({:?})", info.name, info.backend);
@@ -250,938 +423,1400 @@ fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
         queue,
         info,
         limits,
-        conv_layout,
-        conv_pl,
-        conv_t_layout,
-        conv_t_pl,
-        fft_layout,
+        matmul_layout,
+        matmul_fp8,
+        matmul_f32,
+        attn_layout,
+        attn_pl,
+        attn_pipes: Mutex::new(HashMap::new()),
         ops_layout,
-        conv_pipes: Mutex::new(HashMap::new()),
-        conv_t_pipes: Mutex::new(HashMap::new()),
-        fft_rfft_rows,
-        fft_rfft_cols,
-        fft_irfft_cols,
-        fft_irfft_rows_add,
-        op_chw4_to_nhwc4,
-        op_nhwc4_to_chw3,
-        op_concat_nhwc,
-        dummy,
+        op_layernorm_mod,
+        op_qkv_norm_rope,
+        op_swiglu,
+        op_copy_2d,
+        vae_conv_layout,
+        vae_conv,
+        vae_ops_layout,
+        vae_gn_silu,
+        vae_upsample,
+        vae_chw3_to_nhwc4,
+        vae_nhwc3_to_chw3,
+        vae_patchify,
+        vae_unpatchify,
+        dummy_ro,
+        dummy_rw,
     })
 }
 
-impl Dev {
-    fn conv_pipeline(&self, bm: u32, bn: u32, bk: u32) -> Result<wgpu::ComputePipeline, String> {
-        let mut map = self.conv_pipes.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(p) = map.get(&(bm, bn, bk)) {
-            return Ok(p.clone());
-        }
-        let b_vecs = bk * (bn / 4);
-        let src = include_str!("wgsl/lama_conv.wgsl")
-            .replace("{{BM}}", &bm.to_string())
-            .replace("{{BN}}", &bn.to_string())
-            .replace("{{BK}}", &bk.to_string())
-            .replace("{{B_VECS}}", &b_vecs.to_string());
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let p = make_pipeline(&self.device, &self.conv_pl, &format!("lama_conv_{bm}x{bn}x{bk}"), &src, "main");
-        if let Some(err) = pollster::block_on(scope.pop()) {
-            return Err(format!("conv shader ({bm}x{bn}x{bk}) failed: {err}"));
-        }
-        map.insert((bm, bn, bk), p.clone());
-        Ok(p)
-    }
-
-    fn conv_t_pipeline(&self, bm: u32, bn: u32, bk: u32) -> Result<wgpu::ComputePipeline, String> {
-        let mut map = self.conv_t_pipes.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(p) = map.get(&(bm, bn, bk)) {
-            return Ok(p.clone());
-        }
-        let b_vecs = bk * (bn / 4);
-        let src = include_str!("wgsl/lama_conv_transpose.wgsl")
-            .replace("{{BM}}", &bm.to_string())
-            .replace("{{BN}}", &bn.to_string())
-            .replace("{{BK}}", &bk.to_string())
-            .replace("{{B_VECS}}", &b_vecs.to_string());
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let p = make_pipeline(&self.device, &self.conv_t_pl, &format!("lama_conv_t_{bm}x{bn}x{bk}"), &src, "main");
-        if let Some(err) = pollster::block_on(scope.pop()) {
-            return Err(format!("conv_transpose shader ({bm}x{bn}x{bk}) failed: {err}"));
-        }
-        map.insert((bm, bn, bk), p.clone());
-        Ok(p)
-    }
-}
-
-/// The adapter AI Remove would use, or why it cannot use one.
-pub fn adapter() -> Result<String, String> {
-    dev().map(|d| format!("{} ({:?})", d.info.name, d.info.backend))
-}
-
 // ---------------------------------------------------------------------------------------------------------------------
-// Uniform structs
+// Uniform parameter blocks (16-byte aligned)
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct ConvParams {
+struct MatmulP {
+    m: u32,
+    n: u32,
+    k: u32,
+    flags: u32,
+    scale: f32,
+    zero: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AttnP {
+    tokens: u32,
+    hidden: u32,
+    num_heads: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OpsP {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    eps: f32,
+    zero: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VaeConvP {
     in_h: u32,
     in_w: u32,
+    in_c: u32,
     out_h: u32,
     out_w: u32,
-    c0: u32,
-    c1: u32,
-    n: u32,
-    npad: u32,
+    out_c: u32,
     k: u32,
     stride: u32,
     pad: u32,
-    reflect_pad: u32,
-    act: u32,
-    has_pre_add: u32,
-    has_post_add: u32,
+    residual: u32,
     zero: u32,
+    pad0: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct ConvTParams {
-    in_h: u32,
-    in_w: u32,
-    cin: u32,
-    cout: u32,
-    npad: u32,
-    act: u32,
-    zero: u32,
-    _pad: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct FftParams {
+struct VaeOpsP {
     h: u32,
     w: u32,
-    w_half: u32,
-    ch: u32,
-    log2_h: u32,
-    log2_w: u32,
+    c: u32,
+    groups: u32,
+    flag: u32,
+    zero: u32,
+    eps: f32,
+    pad: u32,
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GPU weight containers
+
+struct GpuFp8Linear {
+    weight: wgpu::Buffer,
     scale: f32,
-    zero: u32,
+    out_dim: u32,
+    in_dim: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct OpsParams {
-    hw: u32,
-    c0: u32,
-    c1: u32,
-    zero: u32,
+struct GpuF32Linear {
+    weight: wgpu::Buffer,
+}
+
+struct GpuLinearBias {
+    weight: wgpu::Buffer,
+    bias: wgpu::Buffer,
+}
+
+struct GpuConv2d {
+    weight: wgpu::Buffer,
+    bias: wgpu::Buffer,
+    out_c: u32,
+    in_c_pad: u32,
+    k: u32,
+}
+
+struct GpuGroupNorm {
+    weight: wgpu::Buffer,
+    bias: wgpu::Buffer,
+    c: u32,
+}
+
+struct GpuDoubleBlock {
+    img_q_norm: wgpu::Buffer,
+    img_k_norm: wgpu::Buffer,
+    img_qkv: GpuFp8Linear,
+    img_proj: GpuFp8Linear,
+    img_mlp_in: GpuFp8Linear,
+    img_mlp_out: GpuFp8Linear,
+    txt_q_norm: wgpu::Buffer,
+    txt_k_norm: wgpu::Buffer,
+    txt_qkv: GpuFp8Linear,
+    txt_proj: GpuFp8Linear,
+    txt_mlp_in: GpuFp8Linear,
+    txt_mlp_out: GpuFp8Linear,
+}
+
+struct GpuSingleBlock {
+    q_norm: wgpu::Buffer,
+    k_norm: wgpu::Buffer,
+    l1_qkv: GpuFp8Linear,
+    l1_mlp: GpuFp8Linear,
+    linear2: GpuFp8Linear,
+}
+
+struct GpuVaeResnet {
+    norm1: GpuGroupNorm,
+    conv1: GpuConv2d,
+    norm2: GpuGroupNorm,
+    conv2: GpuConv2d,
+    shortcut: Option<GpuConv2d>,
+}
+
+struct GpuVaeAttn {
+    group_norm: GpuGroupNorm,
+    to_q: GpuLinearBias,
+    to_k: GpuLinearBias,
+    to_v: GpuLinearBias,
+    to_out: GpuLinearBias,
+}
+
+struct GpuVaeDown {
+    resnets: Vec<GpuVaeResnet>,
+    downsample: Option<GpuConv2d>,
+}
+
+struct GpuVaeUp {
+    resnets: Vec<GpuVaeResnet>,
+    upsample: Option<GpuConv2d>,
+}
+
+struct GpuVae {
+    bn_mean: wgpu::Buffer,
+    bn_std: wgpu::Buffer,
+    quant_conv: GpuConv2d,
+    post_quant_conv: GpuConv2d,
+    enc_conv_in: GpuConv2d,
+    enc_down: Vec<GpuVaeDown>,
+    enc_mid_res0: GpuVaeResnet,
+    enc_mid_attn: GpuVaeAttn,
+    enc_mid_res1: GpuVaeResnet,
+    enc_norm_out: GpuGroupNorm,
+    enc_conv_out: GpuConv2d,
+    dec_conv_in: GpuConv2d,
+    dec_mid_res0: GpuVaeResnet,
+    dec_mid_attn: GpuVaeAttn,
+    dec_mid_res1: GpuVaeResnet,
+    dec_up: Vec<GpuVaeUp>,
+    dec_norm_out: GpuGroupNorm,
+    dec_conv_out: GpuConv2d,
+}
+
+/// Timestep / modulation weights kept on CPU (`M = 1` matvecs take ~3 ms with rayon and save 640 MiB VRAM).
+struct CpuModWeights {
+    time_in_1: F32Linear,
+    time_in_2: F32Linear,
+    double_mod_img: F32Linear,
+    double_mod_txt: F32Linear,
+    single_mod: F32Linear,
+    final_mod_shift: F32Linear,
+    final_mod_scale: F32Linear,
+}
+
+struct StepModulations {
+    img_msa: [Vec<f32>; 3],
+    img_mlp: [Vec<f32>; 3],
+    txt_msa: [Vec<f32>; 3],
+    txt_mlp: [Vec<f32>; 3],
+    sng: [Vec<f32>; 3],
+    final_shift: Vec<f32>,
+    final_scale: Vec<f32>,
+}
+
+fn matvec(x: &[f32], l: &F32Linear) -> Vec<f32> {
+    let k = l.in_dim;
+    let mut out = vec![0.0f32; l.out_dim];
+    for (o, slot) in out.iter_mut().enumerate() {
+        let row = &l.weight[o * k..(o + 1) * k];
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut i = 0;
+        while i + 4 <= k {
+            s0 += x[i] * row[i];
+            s1 += x[i + 1] * row[i + 1];
+            s2 += x[i + 2] * row[i + 2];
+            s3 += x[i + 3] * row[i + 3];
+            i += 4;
+        }
+        let mut acc = (s0 + s1) + (s2 + s3);
+        while i < k {
+            acc += x[i] * row[i];
+            i += 1;
+        }
+        *slot = acc;
+    }
+    out
+}
+
+fn silu_vec(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
+}
+
+fn split3_vec(v: &[f32], off: usize, dim: usize) -> [Vec<f32>; 3] {
+    [v[off..off + dim].to_vec(), v[off + dim..off + 2 * dim].to_vec(), v[off + 2 * dim..off + 3 * dim].to_vec()]
+}
+
+impl CpuModWeights {
+    fn compute(&self, cfg: Flux2Config, sigma: f32) -> StepModulations {
+        let h = cfg.hidden_dim;
+        let t_proj = timestep_embedding(sigma * 1000.0, cfg.timestep_channels);
+        let t1 = silu_vec(&matvec(&t_proj, &self.time_in_1));
+        let temb = matvec(&t1, &self.time_in_2);
+        let ts = silu_vec(&temb);
+        let mod_img = matvec(&ts, &self.double_mod_img);
+        let mod_txt = matvec(&ts, &self.double_mod_txt);
+        let mod_sng = matvec(&ts, &self.single_mod);
+        let final_shift = matvec(&ts, &self.final_mod_shift);
+        let final_scale = matvec(&ts, &self.final_mod_scale);
+        StepModulations {
+            img_msa: split3_vec(&mod_img, 0, h),
+            img_mlp: split3_vec(&mod_img, 3 * h, h),
+            txt_msa: split3_vec(&mod_txt, 0, h),
+            txt_mlp: split3_vec(&mod_txt, 3 * h, h),
+            sng: split3_vec(&mod_sng, 0, h),
+            final_shift,
+            final_scale,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Uploaded weights
+// Upload helpers (chunked with periodic flushes so DX12 staging stays bounded)
 
-struct GpuConv {
-    weight: wgpu::Buffer,
-    bias: wgpu::Buffer,
-    c0: usize,
-    c1: usize,
-    n: usize,
-    npad: usize,
-    k: usize,
-    bm: u32,
-    bn: u32,
-    bk: u32,
+struct Uploader<'a> {
+    dev: &'a Dev,
+    pending_bytes: u64,
 }
 
-struct GpuConvT {
-    weight: wgpu::Buffer,
-    bias: wgpu::Buffer,
-    cin: usize,
-    cout: usize,
-    npad: usize,
-    bm: u32,
-    bn: u32,
-    bk: u32,
-}
-
-struct GpuFfc {
-    /// Fused `convl2l` (c0 = local) + `convg2l` (c1 = global) -> local.
-    l2l_g2l: GpuConv,
-    /// `convl2g`: local -> global (with `bn_g` bias folded).
-    l2g: GpuConv,
-    /// `convg2g.conv1`: global -> global/2 + ReLU.
-    spec_conv1: GpuConv,
-    /// `convg2g.fu.conv_layer`: global -> global + ReLU (in frequency domain).
-    spec_fu: GpuConv,
-    /// `convg2g.conv2`: global/2 -> global (zero bias; added to `l2g` before ReLU).
-    spec_conv2: GpuConv,
-}
-
-struct GpuBlock {
-    conv1: GpuFfc,
-    conv2: GpuFfc,
-}
-
-fn blocks(n_aligned: usize, cin: usize) -> (u32, u32, u32) {
-    let bn = if n_aligned.is_multiple_of(64) || n_aligned <= 32 { 64 } else { 32 };
-    let bk = if cin.is_multiple_of(16) {
-        16
-    } else if cin.is_multiple_of(8) {
-        8
-    } else {
-        4
-    };
-    (4096 / bn, bn, bk)
-}
-
-fn round_up(v: usize, to: usize) -> usize {
-    v.div_ceil(to) * to
-}
-
-fn upload_f32(d: &Dev, label: &str, data: &[f32]) -> wgpu::Buffer {
-    let bytes: &[u8] = bytemuck::cast_slice(data);
-    let b = d.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: (bytes.len() as u64).next_multiple_of(4).max(16),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if !bytes.is_empty() {
-        d.queue.write_buffer(&b, 0, bytes);
+impl<'a> Uploader<'a> {
+    fn new(dev: &'a Dev) -> Self {
+        Self { dev, pending_bytes: 0 }
     }
-    b
-}
 
-fn upload_conv(d: &Dev, f: &FoldedConv) -> Result<GpuConv, String> {
-    let n = round_up(f.out_c, 4);
-    let (bm, bn, bk) = blocks(n, f.in_c);
-    d.conv_pipeline(bm, bn, bk)?;
-    let npad = round_up(n, bn as usize);
-    let taps = f.k * f.k;
-    let mut w = vec![0.0f32; taps * f.in_c * npad];
-    for co in 0..f.out_c {
-        for ci in 0..f.in_c {
-            for tap in 0..taps {
-                w[(tap * f.in_c + ci) * npad + co] = f.weight[(co * f.in_c + ci) * taps + tap];
-            }
+    fn flush_if_needed(&mut self, added: u64) {
+        self.pending_bytes += added;
+        if self.pending_bytes >= UPLOAD_FLUSH_BYTES {
+            self.dev.queue.submit([]);
+            let _ = self.dev.device.poll(wgpu::PollType::wait_indefinitely());
+            self.pending_bytes = 0;
         }
     }
-    let mut b = vec![0.0f32; npad];
-    b[..f.out_c].copy_from_slice(&f.bias);
-    Ok(GpuConv { weight: upload_f32(d, "lama_w", &w), bias: upload_f32(d, "lama_b", &b), c0: f.in_c, c1: 0, n, npad, k: f.k, bm, bn, bk })
-}
 
-fn upload_conv_pair(d: &Dev, a: &FoldedConv, b_conv: &FoldedConv) -> Result<GpuConv, String> {
-    let n = round_up(a.out_c, 4);
-    let cin = a.in_c + b_conv.in_c;
-    let (bm, bn, bk) = blocks(n, cin);
-    d.conv_pipeline(bm, bn, bk)?;
-    let npad = round_up(n, bn as usize);
-    let taps = a.k * a.k;
-    let mut w = vec![0.0f32; taps * cin * npad];
-    for co in 0..a.out_c {
-        for ci in 0..a.in_c {
-            for tap in 0..taps {
-                w[(tap * cin + ci) * npad + co] = a.weight[(co * a.in_c + ci) * taps + tap];
+    fn upload_bytes(&mut self, label: &str, bytes: &[u8]) -> Result<wgpu::Buffer, String> {
+        let padded_len = bytes.len().next_multiple_of(16).max(16) as u64;
+        if padded_len > self.dev.limits.max_storage_buffer_binding_size {
+            return Err(format!(
+                "buffer `{label}` ({} MiB) exceeds GPU storage binding limit ({} MiB)",
+                padded_len >> 20,
+                self.dev.limits.max_storage_buffer_binding_size >> 20
+            ));
+        }
+        let buf = self.dev.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: padded_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        if bytes.len().is_multiple_of(4) {
+            self.dev.queue.write_buffer(&buf, 0, bytes);
+        } else {
+            let mut pad = vec![0u8; bytes.len().next_multiple_of(4)];
+            pad[..bytes.len()].copy_from_slice(bytes);
+            self.dev.queue.write_buffer(&buf, 0, &pad);
+        }
+        self.flush_if_needed(padded_len);
+        Ok(buf)
+    }
+
+    fn upload_f32(&mut self, label: &str, data: &[f32]) -> Result<wgpu::Buffer, String> {
+        self.upload_bytes(label, bytemuck::cast_slice(data))
+    }
+
+    fn upload_fp8(&mut self, label: &str, l: &Fp8Linear) -> Result<GpuFp8Linear, String> {
+        if !l.in_dim.is_multiple_of(4) {
+            return Err(format!("FP8 linear `{label}` in_dim {} not divisible by 4", l.in_dim));
+        }
+        let weight = self.upload_bytes(label, &l.weight)?;
+        Ok(GpuFp8Linear { weight, scale: l.weight_scale, out_dim: l.out_dim as u32, in_dim: l.in_dim as u32 })
+    }
+
+    fn upload_fp8_slice(&mut self, label: &str, bytes: &[u8], scale: f32, out_dim: usize, in_dim: usize) -> Result<GpuFp8Linear, String> {
+        if !in_dim.is_multiple_of(4) {
+            return Err(format!("FP8 linear `{label}` in_dim {in_dim} not divisible by 4"));
+        }
+        let weight = self.upload_bytes(label, bytes)?;
+        Ok(GpuFp8Linear { weight, scale, out_dim: out_dim as u32, in_dim: in_dim as u32 })
+    }
+
+    fn upload_f32_lin(&mut self, label: &str, l: &F32Linear) -> Result<GpuF32Linear, String> {
+        let weight = self.upload_f32(label, &l.weight)?;
+        Ok(GpuF32Linear { weight })
+    }
+
+    fn upload_lin_bias(&mut self, label: &str, l: &LinearBiasW) -> Result<GpuLinearBias, String> {
+        let weight = self.upload_f32(&format!("{label}.w"), &l.weight)?;
+        let bias = self.upload_f32(&format!("{label}.b"), &l.bias)?;
+        Ok(GpuLinearBias { weight, bias })
+    }
+
+    /// Repack Conv2d OIHW `[out_c, in_c, k, k]` into OHWI `[out_c, k, k, in_c_pad]` (`in_c_pad % 4 == 0`).
+    fn upload_conv(&mut self, label: &str, c: &Conv2dW) -> Result<GpuConv2d, String> {
+        let in_c_pad = c.in_c.next_multiple_of(4);
+        let kk = c.k * c.k;
+        let mut ohwi = vec![0.0f32; c.out_c * kk * in_c_pad];
+        for oc in 0..c.out_c {
+            for ic in 0..c.in_c {
+                for ky in 0..c.k {
+                    for kx in 0..c.k {
+                        let src = ((oc * c.in_c + ic) * c.k + ky) * c.k + kx;
+                        let dst = ((oc * c.k + ky) * c.k + kx) * in_c_pad + ic;
+                        ohwi[dst] = c.weight[src];
+                    }
+                }
             }
         }
-        for ci in 0..b_conv.in_c {
-            for tap in 0..taps {
-                w[(tap * cin + a.in_c + ci) * npad + co] = b_conv.weight[(co * b_conv.in_c + ci) * taps + tap];
+        let weight = self.upload_f32(&format!("{label}.w"), &ohwi)?;
+        let bias = self.upload_f32(&format!("{label}.b"), &c.bias)?;
+        Ok(GpuConv2d { weight, bias, out_c: c.out_c as u32, in_c_pad: in_c_pad as u32, k: c.k as u32 })
+    }
+
+    fn upload_gn(&mut self, label: &str, g: &GroupNormW) -> Result<GpuGroupNorm, String> {
+        let weight = self.upload_f32(&format!("{label}.w"), &g.weight)?;
+        let bias = self.upload_f32(&format!("{label}.b"), &g.bias)?;
+        Ok(GpuGroupNorm { weight, bias, c: g.c as u32 })
+    }
+
+    fn upload_resnet(&mut self, label: &str, r: &VaeResnetW) -> Result<GpuVaeResnet, String> {
+        Ok(GpuVaeResnet {
+            norm1: self.upload_gn(&format!("{label}.n1"), &r.norm1)?,
+            conv1: self.upload_conv(&format!("{label}.c1"), &r.conv1)?,
+            norm2: self.upload_gn(&format!("{label}.n2"), &r.norm2)?,
+            conv2: self.upload_conv(&format!("{label}.c2"), &r.conv2)?,
+            shortcut: r.shortcut.as_ref().map(|sc| self.upload_conv(&format!("{label}.sc"), sc)).transpose()?,
+        })
+    }
+
+    fn upload_vae_attn(&mut self, label: &str, a: &VaeAttnW) -> Result<GpuVaeAttn, String> {
+        Ok(GpuVaeAttn {
+            group_norm: self.upload_gn(&format!("{label}.gn"), &a.group_norm)?,
+            to_q: self.upload_lin_bias(&format!("{label}.q"), &a.to_q)?,
+            to_k: self.upload_lin_bias(&format!("{label}.k"), &a.to_k)?,
+            to_v: self.upload_lin_bias(&format!("{label}.v"), &a.to_v)?,
+            to_out: self.upload_lin_bias(&format!("{label}.o"), &a.to_out)?,
+        })
+    }
+
+    fn upload_vae(&mut self, v: &VaeWeights) -> Result<GpuVae, String> {
+        let mut enc_down = Vec::with_capacity(v.enc_down.len());
+        for (i, d) in v.enc_down.iter().enumerate() {
+            let mut resnets = Vec::with_capacity(d.resnets.len());
+            for (j, r) in d.resnets.iter().enumerate() {
+                resnets.push(self.upload_resnet(&format!("enc.d{i}.r{j}"), r)?);
             }
+            let downsample = d.downsample.as_ref().map(|c| self.upload_conv(&format!("enc.d{i}.ds"), c)).transpose()?;
+            enc_down.push(GpuVaeDown { resnets, downsample });
+        }
+        let mut dec_up = Vec::with_capacity(v.dec_up.len());
+        for (i, u) in v.dec_up.iter().enumerate() {
+            let mut resnets = Vec::with_capacity(u.resnets.len());
+            for (j, r) in u.resnets.iter().enumerate() {
+                resnets.push(self.upload_resnet(&format!("dec.u{i}.r{j}"), r)?);
+            }
+            let upsample = u.upsample.as_ref().map(|c| self.upload_conv(&format!("dec.u{i}.us"), c)).transpose()?;
+            dec_up.push(GpuVaeUp { resnets, upsample });
+        }
+        Ok(GpuVae {
+            bn_mean: self.upload_f32("vae.bn_m", &v.bn_mean)?,
+            bn_std: self.upload_f32("vae.bn_s", &v.bn_std)?,
+            quant_conv: self.upload_conv("vae.qc", &v.quant_conv)?,
+            post_quant_conv: self.upload_conv("vae.pqc", &v.post_quant_conv)?,
+            enc_conv_in: self.upload_conv("vae.eci", &v.enc_conv_in)?,
+            enc_down,
+            enc_mid_res0: self.upload_resnet("vae.em0", &v.enc_mid_res0)?,
+            enc_mid_attn: self.upload_vae_attn("vae.ema", &v.enc_mid_attn)?,
+            enc_mid_res1: self.upload_resnet("vae.em1", &v.enc_mid_res1)?,
+            enc_norm_out: self.upload_gn("vae.eno", &v.enc_norm_out)?,
+            enc_conv_out: self.upload_conv("vae.eco", &v.enc_conv_out)?,
+            dec_conv_in: self.upload_conv("vae.dci", &v.dec_conv_in)?,
+            dec_mid_res0: self.upload_resnet("vae.dm0", &v.dec_mid_res0)?,
+            dec_mid_attn: self.upload_vae_attn("vae.dma", &v.dec_mid_attn)?,
+            dec_mid_res1: self.upload_resnet("vae.dm1", &v.dec_mid_res1)?,
+            dec_up,
+            dec_norm_out: self.upload_gn("vae.dno", &v.dec_norm_out)?,
+            dec_conv_out: self.upload_conv("vae.dco", &v.dec_conv_out)?,
+        })
+    }
+
+    fn finish(self) {
+        if self.pending_bytes > 0 {
+            self.dev.queue.submit([]);
+            let _ = self.dev.device.poll(wgpu::PollType::wait_indefinitely());
         }
     }
-    let mut bias = vec![0.0f32; npad];
-    for co in 0..a.out_c {
-        bias[co] = a.bias[co] + b_conv.bias[co];
-    }
-    Ok(GpuConv {
-        weight: upload_f32(d, "lama_w_pair", &w),
-        bias: upload_f32(d, "lama_b_pair", &bias),
-        c0: a.in_c,
-        c1: b_conv.in_c,
-        n,
-        npad,
-        k: a.k,
-        bm,
-        bn,
-        bk,
-    })
-}
-
-fn upload_conv_t(d: &Dev, f: &FoldedConvTranspose) -> Result<GpuConvT, String> {
-    let (bm, bn, bk) = blocks(f.out_c, f.in_c);
-    d.conv_t_pipeline(bm, bn, bk)?;
-    let npad = round_up(f.out_c, bn as usize);
-    let taps = f.k * f.k;
-    let mut w = vec![0.0f32; taps * f.in_c * npad];
-    for ci in 0..f.in_c {
-        for co in 0..f.out_c {
-            for tap in 0..taps {
-                w[(tap * f.in_c + ci) * npad + co] = f.weight[(ci * f.out_c + co) * taps + tap];
-            }
-        }
-    }
-    let mut b = vec![0.0f32; npad];
-    b[..f.out_c].copy_from_slice(&f.bias);
-    Ok(GpuConvT { weight: upload_f32(d, "lama_wt", &w), bias: upload_f32(d, "lama_bt", &b), cin: f.in_c, cout: f.out_c, npad, bm, bn, bk })
-}
-
-fn upload_ffc(d: &Dev, f: &FoldedFfc) -> Result<GpuFfc, String> {
-    Ok(GpuFfc {
-        l2l_g2l: upload_conv_pair(d, &f.convl2l, &f.convg2l)?,
-        l2g: upload_conv(d, &f.convl2g)?,
-        spec_conv1: upload_conv(d, &f.convg2g.conv1)?,
-        spec_fu: upload_conv(d, &f.convg2g.fu_conv)?,
-        spec_conv2: upload_conv(d, &f.convg2g.conv2)?,
-    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Reusable activation workspace per (width, height)
+// Reusable per-shape GPU workspace
 
 struct Workspace {
-    width: usize,
-    height: usize,
-    in_chw: wgpu::Buffer,
-    out_chw: wgpu::Buffer,
-    staging: wgpu::Buffer,
-    buf_a: wgpu::Buffer,
-    buf_b: wgpu::Buffer,
-    xl0: wgpu::Buffer,
-    xl1: wgpu::Buffer,
-    xl2: wgpu::Buffer,
-    xg0: wgpu::Buffer,
-    xg1: wgpu::Buffer,
-    xg2: wgpu::Buffer,
-    g_tmp: wgpu::Buffer,
-    s_buf: wgpu::Buffer,
-    fu_out: wgpu::Buffer,
-    freq_a: wgpu::Buffer,
-    freq_b: wgpu::Buffer,
+    latent_h: usize,
+    latent_w: usize,
+    // Shared large scratch buffers (aliased between VAE NHWC and Transformer activations)
+    big_a: wgpu::Buffer,
+    big_b: wgpu::Buffer,
+    big_c: wgpu::Buffer,
+    // Transformer buffers
+    img_in_buf: wgpu::Buffer,
+    x_buf: wgpu::Buffer,    // [S, H] (also holds double-block `hidden` during double stream)
+    ctx_buf: wgpu::Buffer,  // [n_txt, H]
+    norm_buf: wgpu::Buffer, // [S, H]
+    q_buf: wgpu::Buffer,    // [S, H] (and VAE mid_attn Q)
+    k_buf: wgpu::Buffer,    // [S, H] (and VAE mid_attn K)
+    v_buf: wgpu::Buffer,    // [S, H] (and VAE mid_attn V)
+    attn_buf: wgpu::Buffer, // [S, H] (and VAE mid_attn O)
+    out_buf: wgpu::Buffer,  // [max(n_lat * in_ch, 3 * H * W)]
+    rope_buf: wgpu::Buffer, // [S, 2, head_dim]
+    // Small modulation buffers ([H] each, updated per step)
+    mod_img_msa: [wgpu::Buffer; 3],
+    mod_img_mlp: [wgpu::Buffer; 3],
+    mod_txt_msa: [wgpu::Buffer; 3],
+    mod_txt_mlp: [wgpu::Buffer; 3],
+    mod_sng: [wgpu::Buffer; 3],
+    mod_final_shift: wgpu::Buffer,
+    mod_final_scale: wgpu::Buffer,
+}
+
+fn make_rw(dev: &Dev, label: &str, bytes: u64) -> Result<wgpu::Buffer, String> {
+    let size = bytes.next_multiple_of(16).max(16);
+    if size > dev.limits.max_storage_buffer_binding_size {
+        return Err(format!(
+            "workspace buffer `{label}` ({} MiB) exceeds GPU storage binding limit ({} MiB)",
+            size >> 20,
+            dev.limits.max_storage_buffer_binding_size >> 20
+        ));
+    }
+    Ok(dev.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    }))
 }
 
 impl Workspace {
-    fn new(d: &Dev, cfg: LamaConfig, width: usize, height: usize) -> Result<Self, String> {
-        let hw = width * height;
-        let bh = height / 8;
-        let bw = width / 8;
-        let bhw = bh * bw;
-        let bw_half = bw / 2 + 1;
-        let c1 = cfg.ngf;
-        let c2 = cfg.ngf * 2;
-        let c4 = cfg.ngf * 4;
-        let c8 = cfg.bottleneck_ch();
+    fn new(dev: &Dev, cfg: Flux2Config, latent_h: usize, latent_w: usize) -> Result<Self, String> {
+        let img_h = latent_h * 16;
+        let img_w = latent_w * 16;
+        let n_lat = latent_h * latent_w;
+        let n_img = 2 * n_lat;
+        let n_txt = cfg.text_seq_len;
+        let seq = n_txt + n_img;
+        let h = cfg.hidden_dim;
+        let m = cfg.mlp_hidden_dim;
+        let mid_hw = (img_h / 8) * (img_w / 8);
 
-        let size_a = (hw * c1).max((hw / 4) * c2).max((hw / 16) * c4).max(bhw * c8);
-        let size_b = (hw * 4).max((hw / 4) * c2).max((hw / 16) * c4).max(bhw * c8);
-        let max_bytes = (size_a * 4) as u64;
-        let limit = d.limits.max_storage_buffer_binding_size.min(d.limits.max_buffer_size);
-        if max_bytes > limit {
-            return Err(format!("inpaint crop {width}x{height} needs {max_bytes} B > GPU limit {limit} B"));
+        // Peak NHWC size: in dec_up[3].resnets[0], input is [img_h, img_w, vae_channels[1]]!
+        let vae_peak_floats = img_h * img_w * cfg.vae_channels[1];
+        let vae_c0_floats = img_h * img_w * cfg.vae_channels[0];
+        let tf_mlp_floats = seq * (2 * m).max(3 * h);
+        let tf_fused_floats = seq * (h + m);
+        let qkv_single_floats = (seq * h).max(mid_hw * cfg.vae_channels[3]);
+
+        let big_a = make_rw(dev, "ws.big_a", (vae_peak_floats.max(tf_mlp_floats) * 4) as u64)?;
+        let big_b = make_rw(dev, "ws.big_b", (vae_peak_floats.max(tf_fused_floats) * 4) as u64)?;
+        let big_c = make_rw(dev, "ws.big_c", (vae_c0_floats.max(seq * h) * 4) as u64)?;
+
+        let img_in_buf = make_rw(dev, "ws.img_in", (n_img * cfg.in_channels * 4) as u64)?;
+        let x_buf = make_rw(dev, "ws.x", (seq * h * 4) as u64)?;
+        let ctx_buf = make_rw(dev, "ws.ctx", (n_txt * h * 4) as u64)?;
+        let norm_buf = make_rw(dev, "ws.norm", (seq * h * 4) as u64)?;
+        let q_buf = make_rw(dev, "ws.q", (qkv_single_floats * 4) as u64)?;
+        let k_buf = make_rw(dev, "ws.k", (qkv_single_floats * 4) as u64)?;
+        let v_buf = make_rw(dev, "ws.v", (qkv_single_floats * 4) as u64)?;
+        let attn_buf = make_rw(dev, "ws.attn", (qkv_single_floats * 4) as u64)?;
+        let out_floats = (n_lat * cfg.in_channels).max(3 * img_h * img_w);
+        let out_buf = make_rw(dev, "ws.out", (out_floats * 4) as u64)?;
+
+        // Precompute and upload packed 4-axis RoPE `[seq, 2, head_dim]` (cos then sin per token).
+        let (cos_v, sin_v) = build_rope_tables(cfg, latent_h, latent_w);
+        let hd = cfg.head_dim;
+        let mut packed_rope = vec![0.0f32; seq * 2 * hd];
+        for t in 0..seq {
+            packed_rope[t * 2 * hd..t * 2 * hd + hd].copy_from_slice(&cos_v[t * hd..(t + 1) * hd]);
+            packed_rope[t * 2 * hd + hd..(t + 1) * 2 * hd].copy_from_slice(&sin_v[t * hd..(t + 1) * hd]);
         }
+        let rope_buf = make_rw(dev, "ws.rope", (packed_rope.len() * 4) as u64)?;
+        dev.queue.write_buffer(&rope_buf, 0, bytemuck::cast_slice(&packed_rope));
 
-        let mk = |label: &str, floats: usize, usage: wgpu::BufferUsages| -> wgpu::Buffer {
-            d.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (floats.max(4) * 4) as u64, usage, mapped_at_creation: false })
+        let hb = (h * 4) as u64;
+        let make3 = |pfx: &str| -> Result<[wgpu::Buffer; 3], String> {
+            Ok([make_rw(dev, &format!("{pfx}.0"), hb)?, make_rw(dev, &format!("{pfx}.1"), hb)?, make_rw(dev, &format!("{pfx}.2"), hb)?])
         };
-        let rw = wgpu::BufferUsages::STORAGE;
+
         Ok(Self {
-            width,
-            height,
-            in_chw: mk("lama_in_chw", hw * 4, rw | wgpu::BufferUsages::COPY_DST),
-            out_chw: mk("lama_out_chw", hw * 3, rw | wgpu::BufferUsages::COPY_SRC),
-            staging: mk("lama_staging", hw * 3, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
-            buf_a: mk("lama_a", size_a, rw),
-            buf_b: mk("lama_b", size_b, rw),
-            xl0: mk("lama_xl0", bhw * cfg.local_ch, rw),
-            xl1: mk("lama_xl1", bhw * cfg.local_ch, rw),
-            xl2: mk("lama_xl2", bhw * cfg.local_ch, rw),
-            xg0: mk("lama_xg0", bhw * cfg.global_ch, rw),
-            xg1: mk("lama_xg1", bhw * cfg.global_ch, rw),
-            xg2: mk("lama_xg2", bhw * cfg.global_ch, rw),
-            g_tmp: mk("lama_g_tmp", bhw * cfg.global_ch, rw),
-            s_buf: mk("lama_s", bhw * (cfg.global_ch / 2), rw),
-            fu_out: mk("lama_fu_out", bhw * (cfg.global_ch / 2), rw),
-            freq_a: mk("lama_freq_a", bh * bw_half * cfg.global_ch, rw),
-            freq_b: mk("lama_freq_b", bh * bw_half * cfg.global_ch, rw),
+            latent_h,
+            latent_w,
+            big_a,
+            big_b,
+            big_c,
+            img_in_buf,
+            x_buf,
+            ctx_buf,
+            norm_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_buf,
+            out_buf,
+            rope_buf,
+            mod_img_msa: make3("ws.m_imsa")?,
+            mod_img_mlp: make3("ws.m_imlp")?,
+            mod_txt_msa: make3("ws.m_tmsa")?,
+            mod_txt_mlp: make3("ws.m_tmlp")?,
+            mod_sng: make3("ws.m_sng")?,
+            mod_final_shift: make_rw(dev, "ws.m_fs", hb)?,
+            mod_final_scale: make_rw(dev, "ws.m_fc", hb)?,
         })
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Accelerator implementation
+// Dispatch helpers
 
-/// Big-LaMa GPU accelerator backed by `wgpu` WGSL compute shaders.
-pub struct LamaAccelerator {
-    dev: &'static Dev,
-    cfg: LamaConfig,
-    head: GpuConv,
-    down1: GpuConv,
-    down2: GpuConv,
-    down3_l: GpuConv,
-    down3_g: GpuConv,
-    blocks: Vec<GpuBlock>,
-    up1: GpuConvT,
-    up2: GpuConvT,
-    up3: GpuConvT,
-    tail: GpuConv,
-    workspace: Mutex<Option<Workspace>>,
+fn uniform_buf<T: Pod>(dev: &Dev, val: &T) -> wgpu::Buffer {
+    dev.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::bytes_of(val),
+        usage: wgpu::BufferUsages::UNIFORM,
+    })
 }
 
-struct ConvCall<'a> {
-    layer: &'a GpuConv,
-    in_h: usize,
-    in_w: usize,
-    stride: usize,
-    pad: usize,
-    reflect_pad: bool,
-    act: u32,
-    src0: &'a wgpu::Buffer,
-    src1: Option<&'a wgpu::Buffer>,
-    pre_add: Option<&'a wgpu::Buffer>,
-    post_add: Option<&'a wgpu::Buffer>,
-    dst: &'a wgpu::Buffer,
-}
-
-struct FfcIo<'a> {
-    bh: usize,
-    bw: usize,
-    in_l: &'a wgpu::Buffer,
-    in_g: &'a wgpu::Buffer,
-    out_l: &'a wgpu::Buffer,
-    out_g: &'a wgpu::Buffer,
-    res_l: Option<&'a wgpu::Buffer>,
-    res_g: Option<&'a wgpu::Buffer>,
-}
-
-struct BufTriplet<'a> {
-    src0: &'a wgpu::Buffer,
-    src1: Option<&'a wgpu::Buffer>,
-    dst: &'a wgpu::Buffer,
-}
-
-impl LamaAccelerator {
-    /// Upload BN-folded Big-LaMa weights to the GPU and compile all needed pipelines.
-    pub fn new(folded: &FoldedLama) -> Result<Self, String> {
-        let d = dev()?;
-        let _work = crate::exit::enter().ok_or("LightCraft is closing")?;
-        let mut blocks = Vec::with_capacity(folded.blocks.len());
-        for blk in &folded.blocks {
-            blocks.push(GpuBlock { conv1: upload_ffc(d, &blk.conv1)?, conv2: upload_ffc(d, &blk.conv2)? });
-        }
-        Ok(Self {
-            dev: d,
-            cfg: folded.config,
-            head: upload_conv(d, &folded.head)?,
-            down1: upload_conv(d, &folded.down1)?,
-            down2: upload_conv(d, &folded.down2)?,
-            down3_l: upload_conv(d, &folded.down3_l)?,
-            down3_g: upload_conv(d, &folded.down3_g)?,
-            blocks,
-            up1: upload_conv_t(d, &folded.up1)?,
-            up2: upload_conv_t(d, &folded.up2)?,
-            up3: upload_conv_t(d, &folded.up3)?,
-            tail: upload_conv(d, &folded.tail)?,
-            workspace: Mutex::new(None),
-        })
-    }
-
-    fn uniform<T: Pod>(&self, val: &T) -> wgpu::Buffer {
-        self.dev.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::bytes_of(val),
-            usage: wgpu::BufferUsages::UNIFORM,
-        })
-    }
-
-    fn dispatch_conv(&self, enc: &mut wgpu::CommandEncoder, c: ConvCall<'_>) -> Result<(), String> {
-        let out_h = c.in_h / c.stride;
-        let out_w = c.in_w / c.stride;
-        let p = ConvParams {
-            in_h: c.in_h as u32,
-            in_w: c.in_w as u32,
-            out_h: out_h as u32,
-            out_w: out_w as u32,
-            c0: c.layer.c0 as u32,
-            c1: c.layer.c1 as u32,
-            n: c.layer.n as u32,
-            npad: c.layer.npad as u32,
-            k: c.layer.k as u32,
-            stride: c.stride as u32,
-            pad: c.pad as u32,
-            reflect_pad: u32::from(c.reflect_pad),
-            act: c.act,
-            has_pre_add: u32::from(c.pre_add.is_some()),
-            has_post_add: u32::from(c.post_add.is_some()),
-            zero: 0,
-        };
-        let ub = self.uniform(&p);
-        let pipe = self.dev.conv_pipeline(c.layer.bm, c.layer.bn, c.layer.bk)?;
-        let bg = self.dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.dev.conv_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: c.src0.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: c.src1.unwrap_or(&self.dev.dummy).as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: c.layer.weight.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: c.layer.bias.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: c.pre_add.unwrap_or(&self.dev.dummy).as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: c.post_add.unwrap_or(&self.dev.dummy).as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: c.dst.as_entire_binding() },
-            ],
-        });
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipe);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(((out_h * out_w) as u32).div_ceil(c.layer.bm), (c.layer.npad as u32).div_ceil(c.layer.bn), 1);
-        Ok(())
-    }
-
-    fn dispatch_conv_t(
-        &self,
-        enc: &mut wgpu::CommandEncoder,
-        layer: &GpuConvT,
-        in_h: usize,
-        in_w: usize,
-        src: &wgpu::Buffer,
-        dst: &wgpu::Buffer,
-    ) -> Result<(), String> {
-        let p = ConvTParams {
-            in_h: in_h as u32,
-            in_w: in_w as u32,
-            cin: layer.cin as u32,
-            cout: layer.cout as u32,
-            npad: layer.npad as u32,
-            act: 1,
-            zero: 0,
-            _pad: 0,
-        };
-        let ub = self.uniform(&p);
-        let pipe = self.dev.conv_t_pipeline(layer.bm, layer.bn, layer.bk)?;
-        let bg = self.dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.dev.conv_t_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: src.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: layer.weight.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: layer.bias.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: dst.as_entire_binding() },
-            ],
-        });
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipe);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(((in_h * in_w) as u32).div_ceil(layer.bm), (layer.npad as u32).div_ceil(layer.bn), 4);
-        Ok(())
-    }
-
-    fn dispatch_fft(&self, enc: &mut wgpu::CommandEncoder, pipe: &wgpu::ComputePipeline, p: &FftParams, bufs: BufTriplet<'_>, groups: (u32, u32)) {
-        let ub = self.uniform(p);
-        let bg = self.dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.dev.fft_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: bufs.src0.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: bufs.src1.unwrap_or(&self.dev.dummy).as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: bufs.dst.as_entire_binding() },
-            ],
-        });
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(pipe);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(groups.0, groups.1, 1);
-    }
-
-    fn dispatch_op(&self, enc: &mut wgpu::CommandEncoder, pipe: &wgpu::ComputePipeline, p: &OpsParams, bufs: BufTriplet<'_>, threads: u32) {
-        let ub = self.uniform(p);
-        let bg = self.dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.dev.ops_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: bufs.src0.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: bufs.src1.unwrap_or(&self.dev.dummy).as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: bufs.dst.as_entire_binding() },
-            ],
-        });
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(pipe);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(threads.div_ceil(256), 1, 1);
-    }
-
-    fn dispatch_ffc(&self, enc: &mut wgpu::CommandEncoder, ffc: &GpuFfc, ws: &Workspace, io: FfcIo<'_>) -> Result<(), String> {
-        let bw_half = io.bw / 2 + 1;
-        let mid_ch = self.cfg.global_ch / 2;
-        let fft_p = FftParams {
-            h: io.bh as u32,
-            w: io.bw as u32,
-            w_half: bw_half as u32,
-            ch: mid_ch as u32,
-            log2_h: io.bh.trailing_zeros(),
-            log2_w: io.bw.trailing_zeros(),
-            scale: 1.0 / ((io.bh * io.bw) as f32).sqrt(),
-            zero: 0,
-        };
-        // Local branch: ReLU(convl2l(in_l) + convg2l(in_g)) [+ res_l]
-        self.dispatch_conv(
-            enc,
-            ConvCall {
-                layer: &ffc.l2l_g2l,
-                in_h: io.bh,
-                in_w: io.bw,
-                stride: 1,
-                pad: 1,
-                reflect_pad: true,
-                act: 1,
-                src0: io.in_l,
-                src1: Some(io.in_g),
-                pre_add: None,
-                post_add: io.res_l,
-                dst: io.out_l,
-            },
-        )?;
-        // Global branch:
-        // 1. convl2g(in_l) -> ws.g_tmp (carries bn_g bias, no act)
-        self.dispatch_conv(
-            enc,
-            ConvCall {
-                layer: &ffc.l2g,
-                in_h: io.bh,
-                in_w: io.bw,
-                stride: 1,
-                pad: 1,
-                reflect_pad: true,
-                act: 0,
-                src0: io.in_l,
-                src1: None,
-                pre_add: None,
-                post_add: None,
-                dst: &ws.g_tmp,
-            },
-        )?;
-        // 2. SpectralTransform: conv1(in_g) + ReLU -> ws.s_buf
-        self.dispatch_conv(
-            enc,
-            ConvCall {
-                layer: &ffc.spec_conv1,
-                in_h: io.bh,
-                in_w: io.bw,
-                stride: 1,
-                pad: 0,
-                reflect_pad: false,
-                act: 1,
-                src0: io.in_g,
-                src1: None,
-                pre_add: None,
-                post_add: None,
-                dst: &ws.s_buf,
-            },
-        )?;
-        // 3. rfft2(ws.s_buf) -> ws.freq_a -> ws.freq_b
-        self.dispatch_fft(
-            enc,
-            &self.dev.fft_rfft_rows,
-            &fft_p,
-            BufTriplet { src0: &ws.s_buf, src1: None, dst: &ws.freq_a },
-            (io.bh as u32, mid_ch as u32),
-        );
-        self.dispatch_fft(
-            enc,
-            &self.dev.fft_rfft_cols,
-            &fft_p,
-            BufTriplet { src0: &ws.freq_a, src1: None, dst: &ws.freq_b },
-            (bw_half as u32, mid_ch as u32),
-        );
-        // 4. fu.conv_layer(ws.freq_b) + ReLU -> ws.freq_a
-        self.dispatch_conv(
-            enc,
-            ConvCall {
-                layer: &ffc.spec_fu,
-                in_h: io.bh,
-                in_w: bw_half,
-                stride: 1,
-                pad: 0,
-                reflect_pad: false,
-                act: 1,
-                src0: &ws.freq_b,
-                src1: None,
-                pre_add: None,
-                post_add: None,
-                dst: &ws.freq_a,
-            },
-        )?;
-        // 5. irfft2(ws.freq_a) + ws.s_buf -> ws.fu_out
-        self.dispatch_fft(
-            enc,
-            &self.dev.fft_irfft_cols,
-            &fft_p,
-            BufTriplet { src0: &ws.freq_a, src1: None, dst: &ws.freq_b },
-            (bw_half as u32, mid_ch as u32),
-        );
-        self.dispatch_fft(
-            enc,
-            &self.dev.fft_irfft_rows_add,
-            &fft_p,
-            BufTriplet { src0: &ws.freq_b, src1: Some(&ws.s_buf), dst: &ws.fu_out },
-            (io.bh as u32, mid_ch as u32),
-        );
-        // 6. conv2(ws.fu_out) + pre_add(ws.g_tmp) -> ReLU [+ res_g] -> out_g
-        self.dispatch_conv(
-            enc,
-            ConvCall {
-                layer: &ffc.spec_conv2,
-                in_h: io.bh,
-                in_w: io.bw,
-                stride: 1,
-                pad: 0,
-                reflect_pad: false,
-                act: 1,
-                src0: &ws.fu_out,
-                src1: None,
-                pre_add: Some(&ws.g_tmp),
-                post_add: io.res_g,
-                dst: io.out_g,
-            },
-        )?;
-        Ok(())
-    }
-
-    fn run_pass(&self, input: &[f32], width: usize, height: usize) -> Result<Vec<f32>, String> {
-        if let Some(why) = broken_reason() {
-            return Err(format!("stopped after a GPU failure: {why}"));
-        }
-        let bh = height / 8;
-        let bw = width / 8;
-        if bh > 128 || bw > 128 || !bh.is_power_of_two() || !bw.is_power_of_two() {
-            return Err(format!("unsupported bottleneck {bw}x{bh} for GPU FFT"));
-        }
-        let mut ws_guard = self.workspace.lock().unwrap_or_else(PoisonError::into_inner);
-        let recreate = ws_guard.as_ref().is_none_or(|w| w.width != width || w.height != height);
-        if recreate {
-            *ws_guard = Some(Workspace::new(self.dev, self.cfg, width, height)?);
-        }
-        let ws = ws_guard.as_ref().ok_or("workspace missing")?;
-
-        let scope = self.dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        self.dev.queue.write_buffer(&ws.in_chw, 0, bytemuck::cast_slice(input));
-
-        // Encoder 1: CHW->NHWC + head + 3 downsamples
-        let mut enc = self.dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("lama_enc") });
-        let hw = (width * height) as u32;
-        self.dispatch_op(
-            &mut enc,
-            &self.dev.op_chw4_to_nhwc4,
-            &OpsParams { hw, c0: 4, c1: 0, zero: 0 },
-            BufTriplet { src0: &ws.in_chw, src1: None, dst: &ws.buf_b },
-            hw,
-        );
-        self.dispatch_conv(
-            &mut enc,
-            ConvCall {
-                layer: &self.head,
-                in_h: height,
-                in_w: width,
-                stride: 1,
-                pad: 3,
-                reflect_pad: true,
-                act: 1,
-                src0: &ws.buf_b,
-                src1: None,
-                pre_add: None,
-                post_add: None,
-                dst: &ws.buf_a,
-            },
-        )?;
-        self.dispatch_conv(
-            &mut enc,
-            ConvCall {
-                layer: &self.down1,
-                in_h: height,
-                in_w: width,
-                stride: 2,
-                pad: 1,
-                reflect_pad: true,
-                act: 1,
-                src0: &ws.buf_a,
-                src1: None,
-                pre_add: None,
-                post_add: None,
-                dst: &ws.buf_b,
-            },
-        )?;
-        self.dispatch_conv(
-            &mut enc,
-            ConvCall {
-                layer: &self.down2,
-                in_h: height / 2,
-                in_w: width / 2,
-                stride: 2,
-                pad: 1,
-                reflect_pad: true,
-                act: 1,
-                src0: &ws.buf_b,
-                src1: None,
-                pre_add: None,
-                post_add: None,
-                dst: &ws.buf_a,
-            },
-        )?;
-        self.dispatch_conv(
-            &mut enc,
-            ConvCall {
-                layer: &self.down3_l,
-                in_h: height / 4,
-                in_w: width / 4,
-                stride: 2,
-                pad: 1,
-                reflect_pad: true,
-                act: 1,
-                src0: &ws.buf_a,
-                src1: None,
-                pre_add: None,
-                post_add: None,
-                dst: &ws.xl0,
-            },
-        )?;
-        self.dispatch_conv(
-            &mut enc,
-            ConvCall {
-                layer: &self.down3_g,
-                in_h: height / 4,
-                in_w: width / 4,
-                stride: 2,
-                pad: 1,
-                reflect_pad: true,
-                act: 1,
-                src0: &ws.buf_a,
-                src1: None,
-                pre_add: None,
-                post_add: None,
-                dst: &ws.xg0,
-            },
-        )?;
-        self.dev.queue.submit(Some(enc.finish()));
-
-        // Submit FFC blocks in batches of 3 to avoid Windows DX12 TDR timeouts on slower GPUs.
-        // Ping-pong between (xl0, xg0) and (xl2, xg2) using (xl1, xg1) as mid-block scratch so no
-        // buffer is ever bound as both read-only and read-write in the same dispatch.
-        let mut cur_is_0 = true;
-        for chunk in self.blocks.chunks(3) {
-            let mut enc = self.dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("lama_ffc") });
-            for blk in chunk {
-                let (cur_l, cur_g, nxt_l, nxt_g) = if cur_is_0 { (&ws.xl0, &ws.xg0, &ws.xl2, &ws.xg2) } else { (&ws.xl2, &ws.xg2, &ws.xl0, &ws.xg0) };
-                self.dispatch_ffc(
-                    &mut enc,
-                    &blk.conv1,
-                    ws,
-                    FfcIo { bh, bw, in_l: cur_l, in_g: cur_g, out_l: &ws.xl1, out_g: &ws.xg1, res_l: None, res_g: None },
-                )?;
-                self.dispatch_ffc(
-                    &mut enc,
-                    &blk.conv2,
-                    ws,
-                    FfcIo { bh, bw, in_l: &ws.xl1, in_g: &ws.xg1, out_l: nxt_l, out_g: nxt_g, res_l: Some(cur_l), res_g: Some(cur_g) },
-                )?;
-                cur_is_0 = !cur_is_0;
-            }
-            self.dev.queue.submit(Some(enc.finish()));
-        }
-
-        // Final encoder: concat + 3 ConvTranspose upsamples + tail + NHWC->CHW + copy to staging
-        let (final_l, final_g) = if cur_is_0 { (&ws.xl0, &ws.xg0) } else { (&ws.xl2, &ws.xg2) };
-        let mut enc = self.dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("lama_dec") });
-        let bhw = (bh * bw) as u32;
-        self.dispatch_op(
-            &mut enc,
-            &self.dev.op_concat_nhwc,
-            &OpsParams { hw: bhw, c0: self.cfg.local_ch as u32, c1: self.cfg.global_ch as u32, zero: 0 },
-            BufTriplet { src0: final_l, src1: Some(final_g), dst: &ws.buf_b },
-            bhw * self.cfg.bottleneck_ch() as u32,
-        );
-        self.dispatch_conv_t(&mut enc, &self.up1, bh, bw, &ws.buf_b, &ws.buf_a)?;
-        self.dispatch_conv_t(&mut enc, &self.up2, bh * 2, bw * 2, &ws.buf_a, &ws.buf_b)?;
-        self.dispatch_conv_t(&mut enc, &self.up3, bh * 4, bw * 4, &ws.buf_b, &ws.buf_a)?;
-        self.dispatch_conv(
-            &mut enc,
-            ConvCall {
-                layer: &self.tail,
-                in_h: height,
-                in_w: width,
-                stride: 1,
-                pad: 3,
-                reflect_pad: true,
-                act: 2,
-                src0: &ws.buf_a,
-                src1: None,
-                pre_add: None,
-                post_add: None,
-                dst: &ws.buf_b,
-            },
-        )?;
-        self.dispatch_op(
-            &mut enc,
-            &self.dev.op_nhwc4_to_chw3,
-            &OpsParams { hw, c0: 3, c1: 0, zero: 0 },
-            BufTriplet { src0: &ws.buf_b, src1: None, dst: &ws.out_chw },
-            hw,
-        );
-        enc.copy_buffer_to_buffer(&ws.out_chw, 0, &ws.staging, 0, (width * height * 3 * 4) as u64);
-        self.dev.queue.submit(Some(enc.finish()));
-
-        if let Some(err) = pollster::block_on(scope.pop()) {
-            mark_broken(&err.to_string());
-            return Err(format!("GPU validation error: {err}"));
-        }
-
-        let out = read_buffer(&self.dev.device, &ws.staging, width * height * 3)?;
-        if out.iter().any(|v| !v.is_finite()) {
-            return Err("GPU inpaint produced non-finite values".into());
-        }
-        Ok(out)
-    }
-}
-
-fn read_buffer(device: &wgpu::Device, buf: &wgpu::Buffer, len: usize) -> Result<Vec<f32>, String> {
-    let slice = buf.slice(..(len * 4) as u64);
-    let state = Arc::new((Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>), Condvar::new()));
-    let s2 = state.clone();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let mut guard = s2.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(r);
-        s2.1.notify_one();
+fn dispatch_matmul_fp8(
+    dev: &Dev,
+    enc: &mut wgpu::CommandEncoder,
+    x: &wgpu::Buffer,
+    w: &GpuFp8Linear,
+    aux: Option<&wgpu::Buffer>,
+    y: &wgpu::Buffer,
+    m_flags: (u32, u32),
+) {
+    let (m, flags) = m_flags;
+    let p = MatmulP { m, n: w.out_dim, k: w.in_dim, flags, scale: w.scale, zero: 0, pad0: 0, pad1: 0 };
+    let ub = uniform_buf(dev, &p);
+    let bg = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &dev.matmul_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: w.weight.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: aux.unwrap_or(&dev.dummy_ro).as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: y.as_entire_binding() },
+        ],
     });
+    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+    pass.set_pipeline(&dev.matmul_fp8);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.dispatch_workgroups(m.div_ceil(128), w.out_dim.div_ceil(64), 1);
+}
+
+fn dispatch_matmul_f32(
+    dev: &Dev,
+    enc: &mut wgpu::CommandEncoder,
+    x: &wgpu::Buffer,
+    weight: &wgpu::Buffer,
+    aux: Option<&wgpu::Buffer>,
+    y: &wgpu::Buffer,
+    shape: (u32, u32, u32, u32),
+) {
+    let (m, n, k, flags) = shape;
+    let p = MatmulP { m, n, k, flags, scale: 1.0, zero: 0, pad0: 0, pad1: 0 };
+    let ub = uniform_buf(dev, &p);
+    let bg = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &dev.matmul_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: x.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: weight.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: aux.unwrap_or(&dev.dummy_ro).as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: y.as_entire_binding() },
+        ],
+    });
+    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+    pass.set_pipeline(&dev.matmul_f32);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.dispatch_workgroups(m.div_ceil(128), n.div_ceil(64), 1);
+}
+
+fn dispatch_attn(dev: &Dev, enc: &mut wgpu::CommandEncoder, qkv: [&wgpu::Buffer; 3], o: &wgpu::Buffer, shape: (u32, u32, u32)) -> Result<(), String> {
+    let (tokens, num_heads, head_dim) = shape;
+    let pipe = dev.attn_pipeline(head_dim)?;
+    let acfg = attn_cfg_for_head_dim(head_dim)?;
+    let bq = acfg.wg_size / acfg.lanes;
+    let p = AttnP { tokens, hidden: num_heads * head_dim, num_heads, scale: 1.0 / (head_dim as f32).sqrt() };
+    let ub = uniform_buf(dev, &p);
+    let bg = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &dev.attn_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: qkv[0].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: qkv[1].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: qkv[2].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: o.as_entire_binding() },
+        ],
+    });
+    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+    pass.set_pipeline(&pipe);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.dispatch_workgroups(tokens.div_ceil(bq), num_heads, 1);
+    Ok(())
+}
+
+fn dispatch_ops(
+    dev: &Dev,
+    enc: &mut wgpu::CommandEncoder,
+    pipe: &wgpu::ComputePipeline,
+    p: OpsP,
+    srcs: [&wgpu::Buffer; 4],
+    dsts: [&wgpu::Buffer; 3],
+    wg: (u32, u32, u32),
+) {
+    let ub = uniform_buf(dev, &p);
+    let bg = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &dev.ops_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: srcs[0].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: srcs[1].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: srcs[2].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: srcs[3].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: dsts[0].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 6, resource: dsts[1].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 7, resource: dsts[2].as_entire_binding() },
+        ],
+    });
+    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.dispatch_workgroups(wg.0, wg.1, wg.2);
+}
+
+fn dispatch_vae_conv(
+    dev: &Dev,
+    enc: &mut wgpu::CommandEncoder,
+    src: &wgpu::Buffer,
+    conv: &GpuConv2d,
+    dst: &wgpu::Buffer,
+    hw: (u32, u32),
+    opts: (u32, u32, bool),
+) -> (u32, u32) {
+    let (in_h, in_w) = hw;
+    let (stride, pad, residual) = opts;
+    let (out_h, out_w) = if stride == 2 { (in_h / 2, in_w / 2) } else { (in_h, in_w) };
+    let p = VaeConvP {
+        in_h,
+        in_w,
+        in_c: conv.in_c_pad,
+        out_h,
+        out_w,
+        out_c: conv.out_c,
+        k: conv.k,
+        stride,
+        pad,
+        residual: u32::from(residual),
+        zero: 0,
+        pad0: 0,
+    };
+    let ub = uniform_buf(dev, &p);
+    let bg = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &dev.vae_conv_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: src.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: conv.weight.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: conv.bias.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: dst.as_entire_binding() },
+        ],
+    });
+    let total_m = out_h * out_w;
+    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+    pass.set_pipeline(&dev.vae_conv);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.dispatch_workgroups(conv.out_c.div_ceil(64), total_m.div_ceil(64), 1);
+    (out_h, out_w)
+}
+
+fn dispatch_vae_op(
+    dev: &Dev,
+    enc: &mut wgpu::CommandEncoder,
+    pipe: &wgpu::ComputePipeline,
+    p: VaeOpsP,
+    srcs: [&wgpu::Buffer; 3],
+    dst: &wgpu::Buffer,
+    wg: (u32, u32),
+) {
+    let ub = uniform_buf(dev, &p);
+    let bg = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &dev.vae_ops_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: srcs[0].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: srcs[1].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: srcs[2].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: dst.as_entire_binding() },
+        ],
+    });
+    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.dispatch_workgroups(wg.0, wg.1, 1);
+}
+
+fn flush_encoder(dev: &Dev, enc: wgpu::CommandEncoder) -> wgpu::CommandEncoder {
+    // Submit as an independent command list (keeps each DX12 submission well under Windows' 2 s
+    // TDR limit) without blocking CPU↔GPU synchronization so subsequent blocks stay pipelined.
+    dev.queue.submit([enc.finish()]);
+    dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
+}
+
+fn readback_f32(dev: &Dev, src: &wgpu::Buffer, count: usize) -> Result<Vec<f32>, String> {
+    let bytes = (count * 4) as u64;
+    let staging = dev.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("flux2_readback"),
+        size: bytes.next_multiple_of(16).max(16),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(src, 0, &staging, 0, bytes);
+    dev.queue.submit([enc.finish()]);
+
+    let slice = staging.slice(..bytes);
+    let done = Arc::new((Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>), Condvar::new()));
+    let done_cb = done.clone();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let (lock, cv) = &*done_cb;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+        cv.notify_one();
+    });
+
     let deadline = std::time::Instant::now() + TIMEOUT;
     loop {
-        let _ = device.poll(wgpu::PollType::Poll);
-        let guard = state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = dev.device.poll(wgpu::PollType::Poll);
+        let (lock, cv) = &*done;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(res) = guard.as_ref() {
-            res.as_ref().map_err(|e| format!("buffer map failed: {e}"))?;
+            res.clone().map_err(|e| format!("GPU readback map failed: {e}"))?;
             break;
         }
         let now = std::time::Instant::now();
         if now >= deadline {
-            mark_broken("GPU inpaint timed out");
-            return Err("GPU inpaint timed out".into());
+            mark_broken("GPU pass timed out");
+            return Err("GPU pass timed out".into());
         }
-        let _ = state.1.wait_timeout(guard, Duration::from_millis(5).min(deadline - now));
+        let _ = cv.wait_timeout(guard, Duration::from_millis(4).min(deadline - now));
     }
-    let view = slice.get_mapped_range().map_err(|e| {
-        buf.unmap();
-        format!("mapped range failed: {e}")
-    })?;
-    let out: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+
+    let view = slice.get_mapped_range().map_err(|e| format!("GPU readback range failed: {e}"))?;
+    let floats: &[f32] = bytemuck::cast_slice(&view);
+    let out = floats.to_vec();
     drop(view);
-    buf.unmap();
+    staging.unmap();
     Ok(out)
 }
 
-impl InpaintAccel for LamaAccelerator {
-    fn forward(&self, input: &[f32], width: usize, height: usize) -> Result<Vec<f32>, String> {
+// ---------------------------------------------------------------------------------------------------------------------
+// Flux2Accelerator (implements InpaintAccel)
+
+/// Uploaded FLUX.2-klein-4B FP8 + VAE weights on the GPU, ready for repeated inpaint passes.
+pub struct Flux2Accelerator {
+    dev: &'static Dev,
+    cfg: Flux2Config,
+    prompt_ctx: wgpu::Buffer,
+    img_in: GpuF32Linear,
+    double_blocks: Vec<GpuDoubleBlock>,
+    single_blocks: Vec<GpuSingleBlock>,
+    final_linear: GpuF32Linear,
+    vae: GpuVae,
+    cpu_mod: CpuModWeights,
+    ws: Mutex<Option<Workspace>>,
+}
+
+impl Flux2Accelerator {
+    /// Upload `weights` to the GPU (FP8 weights stay 1 byte/weight in VRAM).
+    pub fn new(weights: &Flux2Weights) -> Result<Self, String> {
+        let dev = dev()?;
         let _work = crate::exit::enter().ok_or("LightCraft is closing")?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_pass(input, width, height)))
-            .unwrap_or_else(|_| Err("GPU inpaint panicked".into()))
+        let scope = dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let cfg = weights.config;
+        let h = cfg.hidden_dim;
+        let m = cfg.mlp_hidden_dim;
+
+        // Pre-compile the attention kernels for this config's head dims so compilation errors surface at load time.
+        let _ = dev.attn_pipeline(cfg.head_dim as u32)?;
+        let _ = dev.attn_pipeline(cfg.vae_channels[3] as u32)?;
+
+        let mut up = Uploader::new(dev);
+        let prompt_ctx = up.upload_f32("tf.prompt_ctx", &weights.prompt_ctx)?;
+        let img_in = up.upload_f32_lin("tf.img_in", &weights.img_in)?;
+
+        let mut double_blocks = Vec::with_capacity(weights.double_blocks.len());
+        for (i, b) in weights.double_blocks.iter().enumerate() {
+            double_blocks.push(upload_double_block(&mut up, i, b)?);
+        }
+
+        let mut single_blocks = Vec::with_capacity(weights.single_blocks.len());
+        for (i, b) in weights.single_blocks.iter().enumerate() {
+            single_blocks.push(upload_single_block(&mut up, i, b, h, m)?);
+        }
+
+        let final_linear = up.upload_f32_lin("tf.final", &weights.final_linear)?;
+        let vae = up.upload_vae(&weights.vae)?;
+        up.finish();
+
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(format!("GPU upload validation error: {err}"));
+        }
+
+        let cpu_mod = CpuModWeights {
+            time_in_1: weights.time_in_1.clone(),
+            time_in_2: weights.time_in_2.clone(),
+            double_mod_img: weights.double_mod_img.clone(),
+            double_mod_txt: weights.double_mod_txt.clone(),
+            single_mod: weights.single_mod.clone(),
+            final_mod_shift: weights.final_mod_shift.clone(),
+            final_mod_scale: weights.final_mod_scale.clone(),
+        };
+
+        Ok(Self { dev, cfg, prompt_ctx, img_in, double_blocks, single_blocks, final_linear, vae, cpu_mod, ws: Mutex::new(None) })
+    }
+
+    fn ensure_ws<'a>(&self, guard: &'a mut Option<Workspace>, latent_h: usize, latent_w: usize) -> Result<&'a Workspace, String> {
+        let rebuild = match guard.as_ref() {
+            Some(ws) => ws.latent_h != latent_h || ws.latent_w != latent_w,
+            None => true,
+        };
+        if rebuild {
+            *guard = Some(Workspace::new(self.dev, self.cfg, latent_h, latent_w)?);
+        }
+        guard.as_ref().ok_or_else(|| "missing workspace".into())
+    }
+
+    fn run_vae_resnet(&self, enc: &mut wgpu::CommandEncoder, r: &GpuVaeResnet, cur_idx: &mut usize, bufs: [&wgpu::Buffer; 3], h: u32, w: u32) {
+        let cur = *cur_idx;
+        // Buffers 0 and 1 are sized for peak `H * W * ch[1]` (e.g. dec_up[3].resnets[0] norm1);
+        // buffer 2 is sized for `H * W * ch[0]`. Keep full-res ch[1] intermediates in {0, 1}.
+        let tmp1 = if cur == 0 { 1 } else { 0 };
+        let tmp2 = if cur == 2 { 1 } else { 2 };
+        let groups1 = (self.cfg.vae_groups as u32).min(r.norm1.c);
+        dispatch_vae_op(
+            self.dev,
+            enc,
+            &self.dev.vae_gn_silu,
+            VaeOpsP { h, w, c: r.norm1.c, groups: groups1, flag: 1, zero: 0, eps: self.cfg.eps, pad: 0 },
+            [bufs[cur], &r.norm1.weight, &r.norm1.bias],
+            bufs[tmp1],
+            (groups1, 1),
+        );
+        dispatch_vae_conv(self.dev, enc, bufs[tmp1], &r.conv1, bufs[tmp2], (h, w), (1, 1, false));
+        let groups2 = (self.cfg.vae_groups as u32).min(r.norm2.c);
+        dispatch_vae_op(
+            self.dev,
+            enc,
+            &self.dev.vae_gn_silu,
+            VaeOpsP { h, w, c: r.norm2.c, groups: groups2, flag: 1, zero: 0, eps: self.cfg.eps, pad: 0 },
+            [bufs[tmp2], &r.norm2.weight, &r.norm2.bias],
+            bufs[tmp1],
+            (groups2, 1),
+        );
+        if let Some(sc) = &r.shortcut {
+            dispatch_vae_conv(self.dev, enc, bufs[cur], sc, bufs[tmp2], (h, w), (1, 0, false));
+            dispatch_vae_conv(self.dev, enc, bufs[tmp1], &r.conv2, bufs[tmp2], (h, w), (1, 1, true));
+            *cur_idx = tmp2;
+        } else {
+            dispatch_vae_conv(self.dev, enc, bufs[tmp1], &r.conv2, bufs[cur], (h, w), (1, 1, true));
+        }
+    }
+
+    fn run_vae_mid_attn(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        a: &GpuVaeAttn,
+        x_buf: &wgpu::Buffer,
+        tmp_buf: &wgpu::Buffer,
+        ws: &Workspace,
+        hw_dims: (u32, u32),
+    ) -> Result<(), String> {
+        let (h, w) = hw_dims;
+        let c = a.group_norm.c;
+        let hw = h * w;
+        let groups = (self.cfg.vae_groups as u32).min(c);
+        dispatch_vae_op(
+            self.dev,
+            enc,
+            &self.dev.vae_gn_silu,
+            VaeOpsP { h, w, c, groups, flag: 0, zero: 0, eps: self.cfg.eps, pad: 0 },
+            [x_buf, &a.group_norm.weight, &a.group_norm.bias],
+            tmp_buf,
+            (groups, 1),
+        );
+        dispatch_matmul_f32(self.dev, enc, tmp_buf, &a.to_q.weight, Some(&a.to_q.bias), &ws.q_buf, (hw, c, c, 1));
+        dispatch_matmul_f32(self.dev, enc, tmp_buf, &a.to_k.weight, Some(&a.to_k.bias), &ws.k_buf, (hw, c, c, 1));
+        dispatch_matmul_f32(self.dev, enc, tmp_buf, &a.to_v.weight, Some(&a.to_v.bias), &ws.v_buf, (hw, c, c, 1));
+        dispatch_attn(self.dev, enc, [&ws.q_buf, &ws.k_buf, &ws.v_buf], &ws.attn_buf, (hw, 1, c))?;
+        // flags = 3 (bias + residual directly into x_buf)
+        dispatch_matmul_f32(self.dev, enc, &ws.attn_buf, &a.to_out.weight, Some(&a.to_out.bias), x_buf, (hw, c, c, 3));
+        Ok(())
+    }
+}
+
+fn upload_double_block(up: &mut Uploader<'_>, i: usize, b: &DoubleBlockW) -> Result<GpuDoubleBlock, String> {
+    let p = format!("db{i}");
+    Ok(GpuDoubleBlock {
+        img_q_norm: up.upload_f32(&format!("{p}.iqn"), &b.img_q_norm)?,
+        img_k_norm: up.upload_f32(&format!("{p}.ikn"), &b.img_k_norm)?,
+        img_qkv: up.upload_fp8(&format!("{p}.iqkv"), &b.img_qkv)?,
+        img_proj: up.upload_fp8(&format!("{p}.iproj"), &b.img_proj)?,
+        img_mlp_in: up.upload_fp8(&format!("{p}.imi"), &b.img_mlp_in)?,
+        img_mlp_out: up.upload_fp8(&format!("{p}.imo"), &b.img_mlp_out)?,
+        txt_q_norm: up.upload_f32(&format!("{p}.tqn"), &b.txt_q_norm)?,
+        txt_k_norm: up.upload_f32(&format!("{p}.tkn"), &b.txt_k_norm)?,
+        txt_qkv: up.upload_fp8(&format!("{p}.tqkv"), &b.txt_qkv)?,
+        txt_proj: up.upload_fp8(&format!("{p}.tproj"), &b.txt_proj)?,
+        txt_mlp_in: up.upload_fp8(&format!("{p}.tmi"), &b.txt_mlp_in)?,
+        txt_mlp_out: up.upload_fp8(&format!("{p}.tmo"), &b.txt_mlp_out)?,
+    })
+}
+
+fn upload_single_block(up: &mut Uploader<'_>, i: usize, b: &SingleBlockW, h: usize, m: usize) -> Result<GpuSingleBlock, String> {
+    let p = format!("sb{i}");
+    let qkv_bytes = 3 * h * h;
+    let l1_qkv = up.upload_fp8_slice(&format!("{p}.l1q"), &b.linear1.weight[..qkv_bytes], b.linear1.weight_scale, 3 * h, h)?;
+    let l1_mlp = up.upload_fp8_slice(&format!("{p}.l1m"), &b.linear1.weight[qkv_bytes..], b.linear1.weight_scale, 2 * m, h)?;
+    Ok(GpuSingleBlock {
+        q_norm: up.upload_f32(&format!("{p}.qn"), &b.q_norm)?,
+        k_norm: up.upload_f32(&format!("{p}.kn"), &b.k_norm)?,
+        l1_qkv,
+        l1_mlp,
+        linear2: up.upload_fp8(&format!("{p}.l2"), &b.linear2)?,
+    })
+}
+
+impl InpaintAccel for Flux2Accelerator {
+    fn vae_encode(&self, rgb_chw: &[f32], width: usize, height: usize) -> Result<Vec<f32>, String> {
+        if let Some(why) = broken_reason() {
+            return Err(why);
+        }
+        let _work = crate::exit::enter().ok_or("LightCraft is closing")?;
+        let (lh, lw) = (height / 16, width / 16);
+        let mut ws_guard = self.ws.lock().unwrap_or_else(PoisonError::into_inner);
+        let ws = self.ensure_ws(&mut ws_guard, lh, lw)?;
+
+        let scope = self.dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.dev.queue.write_buffer(&ws.out_buf, 0, bytemuck::cast_slice(rgb_chw));
+
+        let mut enc = self.dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let (mut cur_h, mut cur_w) = (height as u32, width as u32);
+        // CHW [3, H, W] -> NHWC [H, W, 4] in big_b, then enc_conv_in -> big_a
+        dispatch_vae_op(
+            self.dev,
+            &mut enc,
+            &self.dev.vae_chw3_to_nhwc4,
+            VaeOpsP { h: cur_h, w: cur_w, c: 4, groups: 1, flag: 0, zero: 0, eps: 0.0, pad: 0 },
+            [&ws.out_buf, &self.dev.dummy_ro, &self.dev.dummy_ro],
+            &ws.big_b,
+            ((cur_h * cur_w).div_ceil(256), 1),
+        );
+        dispatch_vae_conv(self.dev, &mut enc, &ws.big_b, &self.vae.enc_conv_in, &ws.big_a, (cur_h, cur_w), (1, 1, false));
+
+        let bufs = [&ws.big_a, &ws.big_b, &ws.big_c];
+        let mut cur = 0usize;
+        for blk in &self.vae.enc_down {
+            for r in &blk.resnets {
+                self.run_vae_resnet(&mut enc, r, &mut cur, bufs, cur_h, cur_w);
+            }
+            if let Some(ds) = &blk.downsample {
+                let next = (cur + 1) % 3;
+                (cur_h, cur_w) = dispatch_vae_conv(self.dev, &mut enc, bufs[cur], ds, bufs[next], (cur_h, cur_w), (2, 0, false));
+                cur = next;
+            }
+            enc = flush_encoder(self.dev, enc);
+        }
+
+        self.run_vae_resnet(&mut enc, &self.vae.enc_mid_res0, &mut cur, bufs, cur_h, cur_w);
+        self.run_vae_mid_attn(&mut enc, &self.vae.enc_mid_attn, bufs[cur], bufs[(cur + 1) % 3], ws, (cur_h, cur_w))?;
+        self.run_vae_resnet(&mut enc, &self.vae.enc_mid_res1, &mut cur, bufs, cur_h, cur_w);
+
+        let next = (cur + 1) % 3;
+        let next2 = (cur + 2) % 3;
+        let g_out = (self.cfg.vae_groups as u32).min(self.vae.enc_norm_out.c);
+        dispatch_vae_op(
+            self.dev,
+            &mut enc,
+            &self.dev.vae_gn_silu,
+            VaeOpsP { h: cur_h, w: cur_w, c: self.vae.enc_norm_out.c, groups: g_out, flag: 1, zero: 0, eps: self.cfg.eps, pad: 0 },
+            [bufs[cur], &self.vae.enc_norm_out.weight, &self.vae.enc_norm_out.bias],
+            bufs[next],
+            (g_out, 1),
+        );
+        dispatch_vae_conv(self.dev, &mut enc, bufs[next], &self.vae.enc_conv_out, bufs[next2], (cur_h, cur_w), (1, 1, false));
+        dispatch_vae_conv(self.dev, &mut enc, bufs[next2], &self.vae.quant_conv, bufs[next], (cur_h, cur_w), (1, 0, false));
+
+        let total_lat = (lh * lw * self.cfg.in_channels) as u32;
+        dispatch_vae_op(
+            self.dev,
+            &mut enc,
+            &self.dev.vae_patchify,
+            VaeOpsP { h: lh as u32, w: lw as u32, c: self.cfg.vae_latent_ch as u32, groups: 1, flag: 0, zero: 0, eps: 0.0, pad: 0 },
+            [bufs[next], &self.vae.bn_mean, &self.vae.bn_std],
+            &ws.out_buf,
+            (total_lat.div_ceil(256), 1),
+        );
+        self.dev.queue.submit([enc.finish()]);
+
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            mark_broken(&format!("vae_encode validation error: {err}"));
+            return Err(format!("vae_encode validation error: {err}"));
+        }
+        readback_f32(self.dev, &ws.out_buf, total_lat as usize)
+    }
+
+    fn transformer_step(&self, img_tokens: &[f32], latent_h: usize, latent_w: usize, sigma: f32) -> Result<Vec<f32>, String> {
+        if let Some(why) = broken_reason() {
+            return Err(why);
+        }
+        let _work = crate::exit::enter().ok_or("LightCraft is closing")?;
+        let cfg = self.cfg;
+        let h = cfg.hidden_dim as u32;
+        let m = cfg.mlp_hidden_dim as u32;
+        let nh = cfg.num_heads as u32;
+        let hd = cfg.head_dim as u32;
+        let n_txt = cfg.text_seq_len as u32;
+        let n_lat = (latent_h * latent_w) as u32;
+        let n_img = 2 * n_lat;
+        let seq = n_txt + n_img;
+
+        // Compute tiny M=1 timestep & shared modulations on CPU (~3 ms).
+        let mods = self.cpu_mod.compute(cfg, sigma);
+
+        let mut ws_guard = self.ws.lock().unwrap_or_else(PoisonError::into_inner);
+        let ws = self.ensure_ws(&mut ws_guard, latent_h, latent_w)?;
+
+        let scope = self.dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // Upload step inputs & modulations.
+        self.dev.queue.write_buffer(&ws.img_in_buf, 0, bytemuck::cast_slice(img_tokens));
+        for i in 0..3 {
+            self.dev.queue.write_buffer(&ws.mod_img_msa[i], 0, bytemuck::cast_slice(&mods.img_msa[i]));
+            self.dev.queue.write_buffer(&ws.mod_img_mlp[i], 0, bytemuck::cast_slice(&mods.img_mlp[i]));
+            self.dev.queue.write_buffer(&ws.mod_txt_msa[i], 0, bytemuck::cast_slice(&mods.txt_msa[i]));
+            self.dev.queue.write_buffer(&ws.mod_txt_mlp[i], 0, bytemuck::cast_slice(&mods.txt_mlp[i]));
+            self.dev.queue.write_buffer(&ws.mod_sng[i], 0, bytemuck::cast_slice(&mods.sng[i]));
+        }
+        self.dev.queue.write_buffer(&ws.mod_final_shift, 0, bytemuck::cast_slice(&mods.final_shift));
+        self.dev.queue.write_buffer(&ws.mod_final_scale, 0, bytemuck::cast_slice(&mods.final_scale));
+
+        let mut enc = self.dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let dr = &self.dev.dummy_ro;
+        let dw = &self.dev.dummy_rw;
+
+        // Copy pre-projected prompt context into `ws.ctx_buf`, embed image tokens into `ws.x_buf` (rows 0..n_img).
+        enc.copy_buffer_to_buffer(&self.prompt_ctx, 0, &ws.ctx_buf, 0, u64::from(n_txt * h) * 4);
+        dispatch_matmul_f32(self.dev, &mut enc, &ws.img_in_buf, &self.img_in.weight, None, &ws.x_buf, (n_img, h, cfg.in_channels as u32, 0));
+
+        // 5 double-stream blocks (hidden lives in `ws.x_buf[0..n_img]`, ctx in `ws.ctx_buf[0..n_txt]`).
+        for (bi, blk) in self.double_blocks.iter().enumerate() {
+            // Image QKV -> Q/K/V at token offset n_txt
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_layernorm_mod,
+                OpsP { a: n_img, b: h, c: 0, d: 0, e: 0, f: 0, eps: cfg.eps, zero: 0 },
+                [&ws.x_buf, &ws.mod_img_msa[0], &ws.mod_img_msa[1], dr],
+                [&ws.norm_buf, dw, dw],
+                (n_img, 1, 1),
+            );
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.norm_buf, &blk.img_qkv, None, &ws.big_a, (n_img, 0));
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_qkv_norm_rope,
+                OpsP { a: n_img, b: nh, c: hd, d: n_txt, e: seq, f: 0, eps: cfg.eps, zero: 0 },
+                [&ws.big_a, &blk.img_q_norm, &blk.img_k_norm, &ws.rope_buf],
+                [&ws.q_buf, &ws.k_buf, &ws.v_buf],
+                (n_img, nh, 1),
+            );
+
+            // Text QKV -> Q/K/V at token offset 0
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_layernorm_mod,
+                OpsP { a: n_txt, b: h, c: 0, d: 0, e: 0, f: 0, eps: cfg.eps, zero: 0 },
+                [&ws.ctx_buf, &ws.mod_txt_msa[0], &ws.mod_txt_msa[1], dr],
+                [&ws.norm_buf, dw, dw],
+                (n_txt, 1, 1),
+            );
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.norm_buf, &blk.txt_qkv, None, &ws.big_a, (n_txt, 0));
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_qkv_norm_rope,
+                OpsP { a: n_txt, b: nh, c: hd, d: 0, e: seq, f: 0, eps: cfg.eps, zero: 0 },
+                [&ws.big_a, &blk.txt_q_norm, &blk.txt_k_norm, &ws.rope_buf],
+                [&ws.q_buf, &ws.k_buf, &ws.v_buf],
+                (n_txt, nh, 1),
+            );
+
+            // Joint attention over all `seq = n_txt + n_img` tokens -> `ws.attn_buf`
+            dispatch_attn(self.dev, &mut enc, [&ws.q_buf, &ws.k_buf, &ws.v_buf], &ws.attn_buf, (seq, nh, hd))?;
+
+            // Image attention projection + gated residual into `ws.x_buf` (copy img slice to `ws.norm_buf`)
+            enc.copy_buffer_to_buffer(&ws.attn_buf, u64::from(n_txt * h) * 4, &ws.norm_buf, 0, u64::from(n_img * h) * 4);
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.norm_buf, &blk.img_proj, Some(&ws.mod_img_msa[2]), &ws.x_buf, (n_img, 4));
+
+            // Image MLP + gated residual into `ws.x_buf`
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_layernorm_mod,
+                OpsP { a: n_img, b: h, c: 0, d: 0, e: 0, f: 0, eps: cfg.eps, zero: 0 },
+                [&ws.x_buf, &ws.mod_img_mlp[0], &ws.mod_img_mlp[1], dr],
+                [&ws.norm_buf, dw, dw],
+                (n_img, 1, 1),
+            );
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.norm_buf, &blk.img_mlp_in, None, &ws.big_a, (n_img, 0));
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_swiglu,
+                OpsP { a: n_img, b: m, c: m, d: 0, e: 0, f: 0, eps: 0.0, zero: 0 },
+                [&ws.big_a, dr, dr, dr],
+                [&ws.big_b, dw, dw],
+                ((m.div_ceil(256)), n_img, 1),
+            );
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.big_b, &blk.img_mlp_out, Some(&ws.mod_img_mlp[2]), &ws.x_buf, (n_img, 4));
+
+            // Text attention projection + gated residual into `ws.ctx_buf` (`ws.attn_buf` starts at txt row 0!)
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.attn_buf, &blk.txt_proj, Some(&ws.mod_txt_msa[2]), &ws.ctx_buf, (n_txt, 4));
+
+            // Text MLP + gated residual into `ws.ctx_buf`
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_layernorm_mod,
+                OpsP { a: n_txt, b: h, c: 0, d: 0, e: 0, f: 0, eps: cfg.eps, zero: 0 },
+                [&ws.ctx_buf, &ws.mod_txt_mlp[0], &ws.mod_txt_mlp[1], dr],
+                [&ws.norm_buf, dw, dw],
+                (n_txt, 1, 1),
+            );
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.norm_buf, &blk.txt_mlp_in, None, &ws.big_a, (n_txt, 0));
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_swiglu,
+                OpsP { a: n_txt, b: m, c: m, d: 0, e: 0, f: 0, eps: 0.0, zero: 0 },
+                [&ws.big_a, dr, dr, dr],
+                [&ws.big_b, dw, dw],
+                (m.div_ceil(256), n_txt, 1),
+            );
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.big_b, &blk.txt_mlp_out, Some(&ws.mod_txt_mlp[2]), &ws.ctx_buf, (n_txt, 4));
+
+            if bi % 4 == 3 {
+                enc = flush_encoder(self.dev, enc);
+            }
+        }
+
+        // Concatenate `[ctx, hidden]` into `ws.x_buf[0..seq]` (copy hidden to `ws.norm_buf` first so no overlap).
+        enc.copy_buffer_to_buffer(&ws.x_buf, 0, &ws.norm_buf, 0, u64::from(n_img * h) * 4);
+        enc.copy_buffer_to_buffer(&ws.ctx_buf, 0, &ws.x_buf, 0, u64::from(n_txt * h) * 4);
+        enc.copy_buffer_to_buffer(&ws.norm_buf, 0, &ws.x_buf, u64::from(n_txt * h) * 4, u64::from(n_img * h) * 4);
+
+        // 20 single-stream blocks
+        for (bi, blk) in self.single_blocks.iter().enumerate() {
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_layernorm_mod,
+                OpsP { a: seq, b: h, c: 0, d: 0, e: 0, f: 0, eps: cfg.eps, zero: 0 },
+                [&ws.x_buf, &ws.mod_sng[0], &ws.mod_sng[1], dr],
+                [&ws.norm_buf, dw, dw],
+                (seq, 1, 1),
+            );
+            // QKV half of linear1 -> Q/K/V -> MHA -> copy into fused[:, 0..H] (`ws.big_b`)
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.norm_buf, &blk.l1_qkv, None, &ws.big_a, (seq, 0));
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_qkv_norm_rope,
+                OpsP { a: seq, b: nh, c: hd, d: 0, e: seq, f: 0, eps: cfg.eps, zero: 0 },
+                [&ws.big_a, &blk.q_norm, &blk.k_norm, &ws.rope_buf],
+                [&ws.q_buf, &ws.k_buf, &ws.v_buf],
+                (seq, nh, 1),
+            );
+            dispatch_attn(self.dev, &mut enc, [&ws.q_buf, &ws.k_buf, &ws.v_buf], &ws.attn_buf, (seq, nh, hd))?;
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_copy_2d,
+                OpsP { a: seq, b: h, c: h, d: 0, e: h + m, f: 0, eps: 0.0, zero: 0 },
+                [&ws.attn_buf, dr, dr, dr],
+                [&ws.big_b, dw, dw],
+                (h.div_ceil(256), seq, 1),
+            );
+
+            // MLP half of linear1 -> SwiGLU directly into fused[:, H..H+M] (`ws.big_b`)
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.norm_buf, &blk.l1_mlp, None, &ws.big_a, (seq, 0));
+            dispatch_ops(
+                self.dev,
+                &mut enc,
+                &self.dev.op_swiglu,
+                OpsP { a: seq, b: m, c: h + m, d: h, e: 0, f: 0, eps: 0.0, zero: 0 },
+                [&ws.big_a, dr, dr, dr],
+                [&ws.big_b, dw, dw],
+                (m.div_ceil(256), seq, 1),
+            );
+
+            // linear2 + gated residual into `ws.x_buf`
+            dispatch_matmul_fp8(self.dev, &mut enc, &ws.big_b, &blk.linear2, Some(&ws.mod_sng[2]), &ws.x_buf, (seq, 4));
+
+            if bi % 4 == 3 {
+                enc = flush_encoder(self.dev, enc);
+            }
+        }
+
+        // Final AdaLayerNormContinuous + linear on the first `n_lat` image tokens (`x[n_txt .. n_txt + n_lat]`)
+        dispatch_ops(
+            self.dev,
+            &mut enc,
+            &self.dev.op_layernorm_mod,
+            OpsP { a: n_lat, b: h, c: n_txt, d: 0, e: 0, f: 0, eps: cfg.eps, zero: 0 },
+            [&ws.x_buf, &ws.mod_final_shift, &ws.mod_final_scale, dr],
+            [&ws.norm_buf, dw, dw],
+            (n_lat, 1, 1),
+        );
+        dispatch_matmul_f32(self.dev, &mut enc, &ws.norm_buf, &self.final_linear.weight, None, &ws.out_buf, (n_lat, cfg.in_channels as u32, h, 0));
+        self.dev.queue.submit([enc.finish()]);
+
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            mark_broken(&format!("transformer_step validation error: {err}"));
+            return Err(format!("transformer_step validation error: {err}"));
+        }
+        readback_f32(self.dev, &ws.out_buf, (n_lat as usize) * cfg.in_channels)
+    }
+
+    fn vae_decode(&self, latents: &[f32], latent_h: usize, latent_w: usize) -> Result<Vec<f32>, String> {
+        if let Some(why) = broken_reason() {
+            return Err(why);
+        }
+        let _work = crate::exit::enter().ok_or("LightCraft is closing")?;
+        let mut ws_guard = self.ws.lock().unwrap_or_else(PoisonError::into_inner);
+        let ws = self.ensure_ws(&mut ws_guard, latent_h, latent_w)?;
+
+        let scope = self.dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.dev.queue.write_buffer(&ws.out_buf, 0, bytemuck::cast_slice(latents));
+
+        let mut enc = self.dev.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let (mut cur_h, mut cur_w) = ((latent_h * 2) as u32, (latent_w * 2) as u32);
+        let lch = self.cfg.vae_latent_ch as u32;
+
+        // BN denorm + unpatchify 2x2 -> NHWC [2*lh, 2*lw, lch] in big_b
+        dispatch_vae_op(
+            self.dev,
+            &mut enc,
+            &self.dev.vae_unpatchify,
+            VaeOpsP { h: latent_h as u32, w: latent_w as u32, c: lch, groups: 1, flag: 0, zero: 0, eps: 0.0, pad: 0 },
+            [&ws.out_buf, &self.vae.bn_mean, &self.vae.bn_std],
+            &ws.big_b,
+            ((cur_h * cur_w * lch).div_ceil(256), 1),
+        );
+        dispatch_vae_conv(self.dev, &mut enc, &ws.big_b, &self.vae.post_quant_conv, &ws.big_c, (cur_h, cur_w), (1, 0, false));
+        dispatch_vae_conv(self.dev, &mut enc, &ws.big_c, &self.vae.dec_conv_in, &ws.big_a, (cur_h, cur_w), (1, 1, false));
+
+        let bufs = [&ws.big_a, &ws.big_b, &ws.big_c];
+        let mut cur = 0usize;
+        self.run_vae_resnet(&mut enc, &self.vae.dec_mid_res0, &mut cur, bufs, cur_h, cur_w);
+        self.run_vae_mid_attn(&mut enc, &self.vae.dec_mid_attn, bufs[cur], bufs[(cur + 1) % 3], ws, (cur_h, cur_w))?;
+        self.run_vae_resnet(&mut enc, &self.vae.dec_mid_res1, &mut cur, bufs, cur_h, cur_w);
+        enc = flush_encoder(self.dev, enc);
+
+        for blk in &self.vae.dec_up {
+            for r in &blk.resnets {
+                self.run_vae_resnet(&mut enc, r, &mut cur, bufs, cur_h, cur_w);
+            }
+            if let Some(us) = &blk.upsample {
+                let next = if cur == 0 { 1 } else { 0 };
+                let next2 = 1 - next;
+                let out_h = cur_h * 2;
+                let out_w = cur_w * 2;
+                let c = us.out_c;
+                dispatch_vae_op(
+                    self.dev,
+                    &mut enc,
+                    &self.dev.vae_upsample,
+                    VaeOpsP { h: cur_h, w: cur_w, c, groups: 1, flag: 0, zero: 0, eps: 0.0, pad: 0 },
+                    [bufs[cur], &self.dev.dummy_ro, &self.dev.dummy_ro],
+                    bufs[next],
+                    ((out_w * c).div_ceil(256), out_h),
+                );
+                (cur_h, cur_w) = dispatch_vae_conv(self.dev, &mut enc, bufs[next], us, bufs[next2], (out_h, out_w), (1, 1, false));
+                cur = next2;
+            }
+            enc = flush_encoder(self.dev, enc);
+        }
+
+        let next = (cur + 1) % 3;
+        let next2 = (cur + 2) % 3;
+        let g_out = (self.cfg.vae_groups as u32).min(self.vae.dec_norm_out.c);
+        dispatch_vae_op(
+            self.dev,
+            &mut enc,
+            &self.dev.vae_gn_silu,
+            VaeOpsP { h: cur_h, w: cur_w, c: self.vae.dec_norm_out.c, groups: g_out, flag: 1, zero: 0, eps: self.cfg.eps, pad: 0 },
+            [bufs[cur], &self.vae.dec_norm_out.weight, &self.vae.dec_norm_out.bias],
+            bufs[next],
+            (g_out, 1),
+        );
+        dispatch_vae_conv(self.dev, &mut enc, bufs[next], &self.vae.dec_conv_out, bufs[next2], (cur_h, cur_w), (1, 1, false));
+        dispatch_vae_op(
+            self.dev,
+            &mut enc,
+            &self.dev.vae_nhwc3_to_chw3,
+            VaeOpsP { h: cur_h, w: cur_w, c: 3, groups: 1, flag: 0, zero: 0, eps: 0.0, pad: 0 },
+            [bufs[next2], &self.dev.dummy_ro, &self.dev.dummy_ro],
+            &ws.out_buf,
+            ((cur_h * cur_w).div_ceil(256), 1),
+        );
+        self.dev.queue.submit([enc.finish()]);
+
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            mark_broken(&format!("vae_decode validation error: {err}"));
+            return Err(format!("vae_decode validation error: {err}"));
+        }
+        readback_f32(self.dev, &ws.out_buf, 3 * (cur_h as usize) * (cur_w as usize))
     }
 
     fn device(&self) -> String {
@@ -1195,41 +1830,72 @@ impl InpaintAccel for LamaAccelerator {
 
 #[cfg(test)]
 mod tests {
-    use super::LamaAccelerator;
-    use lightcraft_ai_inpaint::{BigLama, Device, FoldedLama, InpaintAccel, LamaConfig, weights};
     use std::sync::Arc;
 
+    use lightcraft_ai_inpaint::transformer::Flux2Transformer;
+    use lightcraft_ai_inpaint::vae::Flux2Vae;
+    use lightcraft_ai_inpaint::weights::synthetic_weights;
+    use lightcraft_ai_inpaint::{Device, Flux2Config, Flux2Klein, InpaintAccel, InpaintProvider, InpaintRequest};
+
+    use super::Flux2Accelerator;
+
     #[test]
-    fn gpu_matches_candle_cpu_on_square_and_rect_crops() {
-        let w = weights::synthetic_weights(LamaConfig::TINY_TEST, 42);
-        let folded = Arc::new(FoldedLama::from_weights_with_config(&w, LamaConfig::TINY_TEST).unwrap());
-        let accel = match LamaAccelerator::new(&folded) {
+    fn gpu_matches_candle_cpu_on_tiny_flux2() {
+        let _guard = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let weights = Arc::new(synthetic_weights(Flux2Config::TINY_TEST, 17));
+        let accel = match Flux2Accelerator::new(&weights) {
             Ok(a) => a,
             Err(why) => {
-                lightcraft_testkit::skip!(Gpu, "{why}");
+                eprintln!("skipping GPU test: {why}");
                 return;
             }
         };
-        let cpu = BigLama::from_folded(folded, Device::Cpu).unwrap();
 
-        for (width, height) in [(64usize, 64usize), (128, 64)] {
-            let input: Vec<f32> = (0..4 * width * height)
-                .map(|i| {
-                    let ch = i / (width * height);
-                    if ch == 3 {
-                        let px = i % (width * height);
-                        let (x, y) = (px % width, px / width);
-                        if x > width / 3 && x < width * 2 / 3 && y > height / 3 && y < height * 2 / 3 { 1.0 } else { 0.0 }
-                    } else {
-                        ((i * 17) % 251) as f32 / 251.0
-                    }
-                })
-                .collect();
-            let y_cpu = cpu.forward_packed(&input, width, height).unwrap();
-            let y_gpu = accel.forward(&input, width, height).unwrap();
-            assert_eq!(y_cpu.len(), y_gpu.len());
-            let max_diff = y_cpu.iter().zip(&y_gpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(max_diff < 1e-3, "CPU vs GPU ({width}x{height}) max_diff={max_diff}");
+        let (width, height) = (32, 32);
+        let (lh, lw) = (height / 16, width / 16);
+        let hw = width * height;
+        let rgb_neg1_1: Vec<f32> = (0..3 * hw).map(|i| ((i % 73) as f32 / 73.0) * 2.0 - 1.0).collect();
+
+        // 1. VAE encode equivalence
+        let cpu_vae = Flux2Vae::new(weights.config, weights.vae.clone(), Device::Cpu);
+        let cpu_lat = cpu_vae.encode(&rgb_neg1_1, width, height).unwrap();
+        let gpu_lat = accel.vae_encode(&rgb_neg1_1, width, height).unwrap();
+        let max_enc = cpu_lat.iter().zip(&gpu_lat).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_enc < 1e-3, "VAE encode GPU vs CPU max diff {max_enc} >= 1e-3");
+
+        // 2. Transformer step equivalence
+        let mut combined = vec![0.0f32; 2 * cpu_lat.len()];
+        for (i, v) in combined[..cpu_lat.len()].iter_mut().enumerate() {
+            *v = ((i % 41) as f32 / 41.0) - 0.5;
         }
+        combined[cpu_lat.len()..].copy_from_slice(&cpu_lat);
+        let cpu_tf = Flux2Transformer::new(weights.clone(), Device::Cpu);
+        let cpu_v = cpu_tf.step(&combined, lh, lw, 0.75).unwrap();
+        let gpu_v = accel.transformer_step(&combined, lh, lw, 0.75).unwrap();
+        let max_tf = cpu_v.iter().zip(&gpu_v).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_tf < 1e-3, "Transformer step GPU vs CPU max diff {max_tf} >= 1e-3");
+
+        // 3. VAE decode equivalence
+        let cpu_dec = cpu_vae.decode(&cpu_lat, lh, lw).unwrap();
+        let gpu_dec = accel.vae_decode(&cpu_lat, lh, lw).unwrap();
+        let max_dec = cpu_dec.iter().zip(&gpu_dec).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_dec < 1e-3, "VAE decode GPU vs CPU max diff {max_dec} >= 1e-3");
+
+        // 4. Full end-to-end Flux2Klein GPU vs CPU pass
+        let rgb_0_1: Vec<f32> = rgb_neg1_1.iter().map(|v| v * 0.5 + 0.5).collect();
+        let mut mask = vec![0.0f32; hw];
+        for y in 8..24 {
+            for x in 8..24 {
+                mask[y * width + x] = 1.0;
+            }
+        }
+        let req = InpaintRequest { rgb_chw: &rgb_0_1, mask: &mask, width, height, seed: Some(99) };
+        let cpu_model = Flux2Klein::from_weights(weights.clone(), Device::Cpu).with_steps(2);
+        let gpu_model = Flux2Klein::load_accelerated(weights.config, Box::new(accel), None, None).with_steps(2);
+        let out_cpu = cpu_model.inpaint(&req).unwrap();
+        let out_gpu = gpu_model.inpaint(&req).unwrap();
+        assert!(gpu_model.fallback_reason().is_none(), "unexpected GPU fallback: {:?}", gpu_model.fallback_reason());
+        let max_e2e = out_cpu.rgb_chw.iter().zip(&out_gpu.rgb_chw).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_e2e < 2e-3, "E2E GPU vs CPU max diff {max_e2e} >= 2e-3");
     }
 }

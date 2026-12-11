@@ -96,8 +96,11 @@ fn spot_ai_remove(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.inpainter.installed() {
         let dir_hint = s.inpainter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
         return Err(crate::EngineError::ModelMissing {
-            model: crate::AiModel::BigLama,
-            msg: format!("{}. Download it (~195 MB, {LICENSE_NAME}) or place big-lama.safetensors in {dir_hint}.", inpaint::NOT_INSTALLED),
+            model: crate::AiModel::Flux2Klein,
+            msg: format!(
+                "{}. Place flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors (~3.96 GiB, {LICENSE_NAME}) in {dir_hint}.",
+                inpaint::NOT_INSTALLED
+            ),
         });
     }
     let d_def = Spot::default();
@@ -211,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Remove",
             [],
             None,
-            "{points?: [[x,y],…], size?, feather?, opacity?, maskId?: mask id (converts a mask such as SAM 3 Object/Describe into an AI Remove spot)} → {index, ready} — non-destructive local AI object removal (Big-LaMa)",
+            "{points?: [[x,y],…], size?, feather?, opacity?, maskId?: mask id (converts a mask such as SAM 3 Object/Describe into an AI Remove spot)} → {index, ready} — non-destructive local AI object removal (FLUX.2-klein-4B FP8)",
             has_active,
             spot_ai_remove
         ),
@@ -229,7 +232,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download AI Remove Model",
             [],
             None,
-            "{acknowledged: true} → {started, installed, downloading} — download Big-LaMa (~195 MB, Apache-2.0) in the background with SHA-256 verification",
+            "{acknowledged: true} → {started, installed, downloading} — download FLUX.2-klein-4B FP8 (~3.96 GiB, Apache-2.0) in the background with SHA-256 verification",
             always,
             model_download
         ),
@@ -238,7 +241,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cancel AI Remove Model Download",
             [],
             None,
-            "{} → {cancelled} — cancel an active Big-LaMa model download (resumes later)",
+            "{} → {cancelled} — cancel an active FLUX.2-klein model download (resumes later)",
             always,
             model_cancel
         ),
@@ -247,7 +250,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Install AI Remove Model from File",
             [],
             None,
-            "{path, acknowledged: true} → {installed, sha256} — validate and install a local big-lama.safetensors file",
+            "{path, acknowledged: true} → {installed, sha256} — validate and install a local FLUX.2-klein .safetensors file (transformer, VAE, or prompt embedding)",
             always,
             model_install
         ),
@@ -256,7 +259,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove AI Remove Model",
             [],
             None,
-            "{} → {removed} — delete the installed Big-LaMa model (cached patches stay until cleared)",
+            "{} → {removed} — delete the installed FLUX.2-klein model files (cached patches stay until cleared)",
             always,
             model_remove
         ),
@@ -265,7 +268,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Remove Settings",
             [],
             None,
-            "{runOn?: auto | cpu} → {runOn} — choose where Big-LaMa runs (Settings ▸ Performance ▸ AI Remove)",
+            "{runOn?: auto | cpu} → {runOn} — choose where FLUX.2-klein runs (Settings ▸ Performance ▸ AI Remove)",
             always,
             settings
         ),

@@ -1,6 +1,6 @@
-//! Background AI Remove worker thread: loads Big-LaMa on demand (GPU via `lightcraft-gpu` wgpu
-//! or macOS Metal, CPU fallback), unloads after 10 minutes idle, runs adaptive HDR crop inpainting
-//! with boundary pinning and grain matching, and writes `.lcinp` cache files.
+//! Background AI Remove worker thread: loads FLUX.2-klein-4B FP8 on demand (GPU via `lightcraft-gpu`
+//! wgpu or macOS Metal, CPU fallback), unloads after 10 minutes idle, runs adaptive HDR crop
+//! inpainting with boundary pinning and grain matching, and writes `.lcinp` cache files.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -9,11 +9,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lightcraft_ai_inpaint::{BigLama, InpaintProvider, InpaintRequest, MAX_SIDE, snapped_size};
+use lightcraft_ai_inpaint::{Flux2Klein, InpaintProvider, InpaintRequest, MAX_SIDE, snapped_size};
 use lightcraft_develop::{DevelopSettings, Spot, SpotMode};
-use lightcraft_pipeline::spots::{
-    AiCompositeCtx, AiPatch, AiPatches, CropTransfer, HealMethod, ai_spot_box, apply_ai_spot, finish_ai_patch, rasterize_spot_mask,
-};
+use lightcraft_pipeline::spots::{AiCompositeCtx, AiPatch, AiPatches, CropTransfer, HealMethod, ai_spot_box, apply_ai_spot, rasterize_spot_mask};
 use lightcraft_pipeline::{RenderRequest, SourceInfo};
 use lightcraft_raster::Rgb32f;
 use lightcraft_raster::resample::{Filter, resize};
@@ -25,11 +23,19 @@ use crate::media::SourceRef;
 /// Unload the model after 10 minutes without requests.
 pub const IDLE_UNLOAD: Duration = Duration::from_secs(10 * 60);
 
-/// Context padding factor around the spot bounding box (2.8× gives Big-LaMa rich structural context).
-const CONTEXT_SCALE: f64 = 2.8;
-/// Minimum padding margin (px) around small spots.
+/// Context padding factor around the spot bounding box (3.0× gives FLUX.2-klein rich scene context).
+const CONTEXT_SCALE: f64 = 3.0;
+/// Minimum padding margin (px) on each side around small spots (+128 px total).
 const MIN_MARGIN_PX: usize = 64;
-/// Maximum stored patch side (px) for oversized (> 1024 px) crops so 50 MP RAWs stay fast and compact.
+/// Minimum crop side (px) when the photo is large enough: 512 px gives small spots (<= 160 px)
+/// >= 3x 1:1 sensor context at ~2.3x higher speed, while larger objects smoothly expand up to 768 px.
+const MIN_CROP_SIDE: usize = 512;
+/// Maximum crop aspect ratio (clamped when frame allows so thin strokes keep wide context).
+const MAX_CROP_ASPECT: f64 = 1.35;
+/// Elliptical dilation radius in model space (px) so FLUX.2's 16 px latent seam stays outside the feather band.
+const MODEL_DILATE_BRUSH_PX: usize = 14;
+const MODEL_DILATE_SEG_PX: usize = 16;
+/// Maximum stored patch side (px) for oversized crops so 50 MP RAWs stay fast and compact.
 const MAX_PATCH_SIDE: usize = 2048;
 
 /// Backend status reported in `inpaint.model.status` and Settings ▸ Performance.
@@ -127,44 +133,48 @@ impl Worker {
 struct Loaded {
     dir: PathBuf,
     cpu: bool,
-    model: Arc<BigLama>,
+    model: Arc<Flux2Klein>,
 }
 
-/// Load Big-LaMa from `dir` using GPU when `!cpu` (Metal on macOS, `lightcraft-gpu` wgpu on Windows/Linux),
-/// automatically falling back to CPU if the GPU cannot initialize.
-pub fn load_model(dir: &Path, cpu: bool) -> Result<(Arc<BigLama>, Option<String>), String> {
+/// Load FLUX.2-klein-4B FP8 from `dir` using GPU when `!cpu` (Metal on macOS, `lightcraft-gpu` wgpu
+/// on Windows/Linux), automatically falling back to CPU if the GPU cannot initialize.
+pub fn load_model(dir: &Path, cpu: bool) -> Result<(Arc<Flux2Klein>, Option<String>), String> {
     if cpu {
-        let m = BigLama::load_cpu(dir).map_err(|e| e.to_string())?;
+        let m = Flux2Klein::load_cpu(dir).map_err(|e| e.to_string())?;
         return Ok((Arc::new(m), Some(super::CPU_CHOSEN.into())));
     }
     #[cfg(target_os = "macos")]
     {
         if let Some(why) = lightcraft_gpu::env_off_reason() {
-            let m = BigLama::load_cpu(dir).map_err(|e| e.to_string())?;
+            let m = Flux2Klein::load_cpu(dir).map_err(|e| e.to_string())?;
             return Ok((Arc::new(m), Some(why.into())));
         }
-        match BigLama::load(dir) {
+        match Flux2Klein::load(dir) {
             Ok(m) => return Ok((Arc::new(m), None)),
             Err(e) => {
                 log::warn!("ai-inpaint: Metal load failed ({e}); falling back to CPU");
-                let m = BigLama::load_cpu(dir).map_err(|e2| e2.to_string())?;
+                let m = Flux2Klein::load_cpu(dir).map_err(|e2| e2.to_string())?;
                 return Ok((Arc::new(m), Some(e.to_string())));
             }
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let folded = BigLama::open_folded(dir).map_err(|e| e.to_string())?;
+        let weights = Flux2Klein::open_weights(dir).map_err(|e| e.to_string())?;
         if let Some(why) = lightcraft_gpu::switched_off() {
-            let m = BigLama::from_folded(folded, lightcraft_ai_inpaint::Device::Cpu).map_err(|e| e.to_string())?;
-            return Ok((Arc::new(m), Some(why)));
+            return Ok((Arc::new(Flux2Klein::from_weights(weights, lightcraft_ai_inpaint::Device::Cpu)), Some(why)));
         }
-        match lightcraft_gpu::inpaint::LamaAccelerator::new(&folded) {
-            Ok(accel) => Ok((Arc::new(BigLama::load_accelerated(folded, Box::new(accel))), None)),
+        match lightcraft_gpu::inpaint::Flux2Accelerator::new(&weights) {
+            Ok(accel) => {
+                let cfg = weights.config;
+                // Free the ~4 GB CPU weight copy now that VRAM holds the FP8 tensors; CPU fallback
+                // reloads lazily from `dir` only if a mid-session GPU error ever occurs.
+                drop(weights);
+                Ok((Arc::new(Flux2Klein::load_accelerated(cfg, Box::new(accel), None, Some(dir.to_path_buf()))), None))
+            }
             Err(why) => {
                 log::warn!("ai-inpaint: GPU accelerator unavailable ({why}); using CPU");
-                let m = BigLama::from_folded(folded, lightcraft_ai_inpaint::Device::Cpu).map_err(|e| e.to_string())?;
-                Ok((Arc::new(m), Some(why)))
+                Ok((Arc::new(Flux2Klein::from_weights(weights, lightcraft_ai_inpaint::Device::Cpu)), Some(why)))
             }
         }
     }
@@ -178,7 +188,7 @@ fn run_loop(rx: mpsc::Receiver<Job>, shared: Arc<Shared>) {
             Err(RecvTimeoutError::Timeout) => {
                 if loaded.take().is_some() {
                     shared.loaded.store(false, Ordering::SeqCst);
-                    log::info!("ai-inpaint: unloaded idle Big-LaMa model");
+                    log::info!("ai-inpaint: unloaded idle FLUX.2-klein model");
                 }
                 continue;
             }
@@ -277,15 +287,18 @@ pub fn compute_spot_patch(
     let sw = sx1 - sx0;
     let sh = sy1 - sy0;
 
-    // Expand by CONTEXT_SCALE (with MIN_MARGIN_PX floor), clamped to frame.
-    let mut target_w = (((sw as f64) * CONTEXT_SCALE).ceil() as usize).max(sw + 2 * MIN_MARGIN_PX).min(fw);
-    let mut target_h = (((sh as f64) * CONTEXT_SCALE).ceil() as usize).max(sh + 2 * MIN_MARGIN_PX).min(fh);
+    // Expand to a square-ish context window (3× spot max side, >= +128 px, >= 768 px when frame
+    // allows, aspect <= 1.35:1) so FLUX.2-klein always sees rich surrounding scene geometry.
+    let base = sw.max(sh);
+    let side = (((base as f64) * CONTEXT_SCALE).ceil() as usize).max(base + 2 * MIN_MARGIN_PX).max(MIN_CROP_SIDE).min(fw.max(fh));
+    let mut target_w = side.min(fw);
+    let mut target_h = side.min(fh);
+    if target_w > target_h && fw >= target_h {
+        target_w = target_w.min(((target_h as f64) * MAX_CROP_ASPECT).floor() as usize).max(sw);
+    } else if target_h > target_w && fh >= target_w {
+        target_h = target_h.min(((target_w as f64) * MAX_CROP_ASPECT).floor() as usize).max(sh);
+    }
     let (iw, ih) = snapped_size(target_w, target_h, MAX_SIDE);
-    // When running at 1:1 sensor resolution (<= MAX_SIDE), expand the crop directly to the
-    // power-of-two model dimensions using real surrounding photo pixels instead of padding.
-    // When downscaling (> MAX_SIDE), expand the shorter side to match (iw, ih) aspect so Big-LaMa
-    // sees un-stretched geometry. Never reflect-pad interior pixels: mirroring an interior object
-    // into unmasked padding hands Big-LaMa's global Fourier convolutions unmasked copies to rebuild.
     if target_w <= MAX_SIDE && target_h <= MAX_SIDE {
         target_w = iw.min(fw);
         target_h = ih.min(fh);
@@ -316,57 +329,57 @@ pub fn compute_spot_patch(
 
     let crop = extract_crop(tap, cx0, cy0, cw, ch);
     let orig_mask = rasterize_spot_mask(spot, frame, fw, fh, ppl, [cx0, cy0, cx1, cy1]);
-    // Dilate binary mask adaptively so anti-aliased edge fringes and SAM 3 boundary halos are
-    // completely covered before Big-LaMa sees the crop.
-    let dilate_r = if spot.mask.is_some() {
-        ((cw.max(ch) as f64 / 64.0).ceil() as usize).clamp(6, 20)
-    } else {
-        ((cw.max(ch) as f64 / 128.0).ceil() as usize).clamp(4, 12)
-    };
-    let dilated_mask = dilate_mask(&orig_mask, cw, ch, dilate_r);
-    let xfer = CropTransfer::measure(&crop, &dilated_mask);
+    let model_dilate_r = if spot.mask.is_some() { MODEL_DILATE_SEG_PX } else { MODEL_DILATE_BRUSH_PX };
+    let seed = spot_seed(spot);
 
-    let pinned = if cw <= MAX_SIDE && ch <= MAX_SIDE {
+    // Store FLUX.2-klein's decoded crop directly (no log-domain Laplace membrane pinning or
+    // synthetic grain injection, which create edge halos on textured VAE transitions).
+    let patch_rgb = if cw <= MAX_SIDE && ch <= MAX_SIDE {
         // Native 1:1 sensor resolution: if the whole photo is smaller than (iw, ih), border-clamp
         // both RGB and mask (only repeats the 1-px outer border, never mirrors interior objects).
-        let (in_img, in_mask) = if cw == iw && ch == ih {
-            (crop.clone(), dilated_mask.clone())
-        } else {
-            (edge_pad_rgb(&crop, iw, ih), edge_pad_mask(&dilated_mask, cw, ch, iw, ih))
-        };
+        let (in_img, base_mask) =
+            if cw == iw && ch == ih { (crop.clone(), orig_mask) } else { (edge_pad_rgb(&crop, iw, ih), edge_pad_mask(&orig_mask, cw, ch, iw, ih)) };
+        let in_mask = dilate_mask_ellipse(&base_mask, iw, ih, model_dilate_r);
+        let xfer = CropTransfer::measure(&in_img, &in_mask);
         let rgb_chw = xfer.encode_chw(&in_img);
-        let out =
-            provider.inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &in_mask, width: iw, height: ih, seed: None }).map_err(|e| e.to_string())?;
+        let out = provider
+            .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &in_mask, width: iw, height: ih, seed: Some(seed) })
+            .map_err(|e| e.to_string())?;
         let decoded = xfer.decode_chw(&out.rgb_chw, iw, ih);
-        let filled_crop = extract_crop(&decoded, 0, 0, cw, ch);
-        finish_ai_patch(&crop, &filled_crop, &dilated_mask)
+        extract_crop(&decoded, 0, 0, cw, ch)
     } else {
-        // Oversized crop (> 1024 px): downscale with strictly non-negative Bilinear filter (zero
-        // Lanczos negative-lobe ringing across the object boundary) and dilate the downscaled mask
-        // by 3 px so no blurred edge pixels of the removed object leak into unmasked context.
+        // Oversized crop (> 768 px): downscale with strictly non-negative Bilinear filter (zero
+        // Lanczos negative-lobe ringing across the object boundary), then dilate elliptically in
+        // model space so the 16 px latent seam stays safely outside the composite feather ramp.
         let small_img = resize(&crop, iw, ih, Filter::Bilinear);
-        let small_mask = dilate_mask(&resample_mask_max(&dilated_mask, cw, ch, iw, ih), iw, ih, 3);
+        let small_mask = dilate_mask_ellipse(&resample_mask_max(&orig_mask, cw, ch, iw, ih), iw, ih, model_dilate_r);
+        let xfer = CropTransfer::measure(&small_img, &small_mask);
         let rgb_chw = xfer.encode_chw(&small_img);
         let out = provider
-            .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &small_mask, width: iw, height: ih, seed: None })
+            .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &small_mask, width: iw, height: ih, seed: Some(seed) })
             .map_err(|e| e.to_string())?;
         let decoded_small = xfer.decode_chw(&out.rgb_chw, iw, ih);
         if cw <= MAX_PATCH_SIDE && ch <= MAX_PATCH_SIDE {
-            let filled_crop = resize(&decoded_small, cw, ch, Filter::Mitchell);
-            finish_ai_patch(&crop, &filled_crop, &dilated_mask)
+            resize(&decoded_small, cw, ch, Filter::Mitchell)
         } else {
             let scale = MAX_PATCH_SIDE as f64 / cw.max(ch) as f64;
             let pw = ((cw as f64 * scale).round() as usize).clamp(iw, MAX_PATCH_SIDE);
             let ph = ((ch as f64 * scale).round() as usize).clamp(ih, MAX_PATCH_SIDE);
-            let orig_p = resize(&crop, pw, ph, Filter::Bilinear);
-            let mask_p = resample_mask_max(&dilated_mask, cw, ch, pw, ph);
-            let filled_p = resize(&decoded_small, pw, ph, Filter::Mitchell);
-            finish_ai_patch(&orig_p, &filled_p, &mask_p)
+            resize(&decoded_small, pw, ph, Filter::Mitchell)
         }
     };
 
     let rect = [cx0 as f64 / fw as f64, cy0 as f64 / fh as f64, cx1 as f64 / fw as f64, cy1 as f64 / fh as f64];
-    Ok(AiPatch { rect, width: pinned.width, height: pinned.height, data: pinned.data })
+    Ok(AiPatch { rect, width: patch_rgb.width, height: patch_rgb.height, data: patch_rgb.data })
+}
+
+fn spot_seed(spot: &Spot) -> u64 {
+    let mut h = 0x517c_c1b7_2722_0a95u64;
+    for p in &spot.points {
+        h ^= p.x.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = h.rotate_left(17) ^ p.y.to_bits().wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    h ^ spot.size.to_bits()
 }
 
 fn extract_crop(img: &Rgb32f, x0: usize, y0: usize, w: usize, h: usize) -> Rgb32f {
@@ -407,32 +420,47 @@ fn edge_pad_mask(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec
     out
 }
 
-fn dilate_mask(mask: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+/// Exact circular/elliptical binary mask dilation (matching `cv2.MORPH_ELLIPSE`).
+fn dilate_mask_ellipse(mask: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
     if radius == 0 || w == 0 || h == 0 {
         return mask.to_vec();
     }
-    let mut tmp = vec![0.0f32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut m = 0.0f32;
-            let x0 = x.saturating_sub(radius);
-            let x1 = (x + radius + 1).min(w);
-            for xx in x0..x1 {
-                m = m.max(mask[y * w + xx]);
-            }
-            tmp[y * w + x] = if m >= 0.5 { 1.0 } else { 0.0 };
-        }
+    // Precompute per-row horizontal half-widths for the disc of radius `radius`.
+    let r_i = radius as isize;
+    let r_sq = r_i * r_i;
+    let mut row_spans: Vec<(isize, usize)> = Vec::with_capacity(2 * radius + 1);
+    for dy in -r_i..=r_i {
+        let dx_max = ((r_sq - dy * dy) as f64).sqrt().floor() as usize;
+        row_spans.push((dy, dx_max));
     }
+    // Collect active pixels (skip empty rows/columns cleanly) and paint disc spans.
     let mut out = vec![0.0f32; w * h];
     for y in 0..h {
-        let y0 = y.saturating_sub(radius);
-        let y1 = (y + radius + 1).min(h);
-        for x in 0..w {
-            let mut m = 0.0f32;
-            for yy in y0..y1 {
-                m = m.max(tmp[yy * w + x]);
+        let row = y * w;
+        // Find contiguous horizontal runs of masked pixels on row `y` so dilation is O(area * r) not O(area * r^2).
+        let mut x = 0;
+        while x < w {
+            if mask[row + x] < 0.5 {
+                x += 1;
+                continue;
             }
-            out[y * w + x] = m;
+            let x_start = x;
+            while x < w && mask[row + x] >= 0.5 {
+                x += 1;
+            }
+            let x_end = x - 1;
+            for &(dy, dx) in &row_spans {
+                let ny = y as isize + dy;
+                if ny < 0 || ny >= h as isize {
+                    continue;
+                }
+                let dst_row = (ny as usize) * w;
+                let a = x_start.saturating_sub(dx);
+                let b = (x_end + dx + 1).min(w);
+                for v in &mut out[dst_row + a..dst_row + b] {
+                    *v = 1.0;
+                }
+            }
         }
     }
     out
