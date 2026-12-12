@@ -310,75 +310,74 @@ impl Flux2Klein {
         res.as_ref().map_err(|e| Error::Model(e.clone()))
     }
 
+    fn run_flow_match<E>(
+        &self,
+        mask_lat: &[f32],
+        size: (usize, usize),
+        seed: u64,
+        encode: impl FnOnce() -> std::result::Result<Vec<f32>, E>,
+        mut step: impl FnMut(&[f32], usize, usize, f32) -> std::result::Result<Vec<f32>, E>,
+        decode: impl FnOnce(&[f32], usize, usize) -> std::result::Result<Vec<f32>, E>,
+    ) -> std::result::Result<Vec<f32>, E> {
+        let (width, height) = size;
+        let (lh, lw) = (height / 16, width / 16);
+        let n_lat = lh * lw;
+        let ch = self.cfg.in_channels;
+        let image_latents = encode()?;
+        let sigmas = scheduler::flow_match_sigmas(n_lat, self.steps);
+        let noise = scheduler::seeded_randn(seed, n_lat * ch);
+        let mut latents = noise.clone();
+        let mut combined = vec![0.0f32; 2 * n_lat * ch];
+        combined[n_lat * ch..].copy_from_slice(&image_latents);
+
+        for i in 0..self.steps {
+            combined[..n_lat * ch].copy_from_slice(&latents);
+            let v_pred = step(&combined, lh, lw, sigmas[i])?;
+            let dt = sigmas[i + 1] - sigmas[i];
+            let s_next = sigmas[i + 1];
+            for tok in 0..n_lat {
+                let m = mask_lat[tok];
+                let inv_m = 1.0 - m;
+                let base = tok * ch;
+                for c in 0..ch {
+                    let k = base + c;
+                    let stepped = latents[k] + dt * v_pred[k];
+                    let proper = if i + 1 < self.steps { s_next * noise[k] + (1.0 - s_next) * image_latents[k] } else { image_latents[k] };
+                    latents[k] = inv_m * proper + m * stepped;
+                }
+            }
+        }
+        decode(&latents, lh, lw)
+    }
+
     fn run_gpu_pass(
         &self,
         accel: &dyn InpaintAccel,
         rgb_neg1_1: &[f32],
         mask_lat: &[f32],
-        width: usize,
-        height: usize,
+        size: (usize, usize),
         seed: u64,
     ) -> std::result::Result<Vec<f32>, String> {
-        let (lh, lw) = (height / 16, width / 16);
-        let n_lat = lh * lw;
-        let ch = self.cfg.in_channels;
-        let image_latents = accel.vae_encode(rgb_neg1_1, width, height)?;
-        let sigmas = scheduler::flow_match_sigmas(n_lat, self.steps);
-        let noise = scheduler::seeded_randn(seed, n_lat * ch);
-        let mut latents = noise.clone();
-        let mut combined = vec![0.0f32; 2 * n_lat * ch];
-        combined[n_lat * ch..].copy_from_slice(&image_latents);
-
-        for i in 0..self.steps {
-            combined[..n_lat * ch].copy_from_slice(&latents);
-            let v_pred = accel.transformer_step(&combined, lh, lw, sigmas[i])?;
-            let dt = sigmas[i + 1] - sigmas[i];
-            let s_next = sigmas[i + 1];
-            for tok in 0..n_lat {
-                let m = mask_lat[tok];
-                let inv_m = 1.0 - m;
-                let base = tok * ch;
-                for c in 0..ch {
-                    let k = base + c;
-                    let stepped = latents[k] + dt * v_pred[k];
-                    let proper = if i + 1 < self.steps { s_next * noise[k] + (1.0 - s_next) * image_latents[k] } else { image_latents[k] };
-                    latents[k] = inv_m * proper + m * stepped;
-                }
-            }
-        }
-        accel.vae_decode(&latents, lh, lw)
+        self.run_flow_match(
+            mask_lat,
+            size,
+            seed,
+            || accel.vae_encode(rgb_neg1_1, size.0, size.1),
+            |combined, lh, lw, sigma| accel.transformer_step(combined, lh, lw, sigma),
+            |latents, lh, lw| accel.vae_decode(latents, lh, lw),
+        )
     }
 
-    fn run_cpu_pass(&self, rgb_neg1_1: &[f32], mask_lat: &[f32], width: usize, height: usize, seed: u64) -> Result<Vec<f32>> {
+    fn run_cpu_pass(&self, rgb_neg1_1: &[f32], mask_lat: &[f32], size: (usize, usize), seed: u64) -> Result<Vec<f32>> {
         let cpu = self.cpu_backend()?;
-        let (lh, lw) = (height / 16, width / 16);
-        let n_lat = lh * lw;
-        let ch = self.cfg.in_channels;
-        let image_latents = cpu.vae.encode(rgb_neg1_1, width, height)?;
-        let sigmas = scheduler::flow_match_sigmas(n_lat, self.steps);
-        let noise = scheduler::seeded_randn(seed, n_lat * ch);
-        let mut latents = noise.clone();
-        let mut combined = vec![0.0f32; 2 * n_lat * ch];
-        combined[n_lat * ch..].copy_from_slice(&image_latents);
-
-        for i in 0..self.steps {
-            combined[..n_lat * ch].copy_from_slice(&latents);
-            let v_pred = cpu.transformer.step(&combined, lh, lw, sigmas[i])?;
-            let dt = sigmas[i + 1] - sigmas[i];
-            let s_next = sigmas[i + 1];
-            for tok in 0..n_lat {
-                let m = mask_lat[tok];
-                let inv_m = 1.0 - m;
-                let base = tok * ch;
-                for c in 0..ch {
-                    let k = base + c;
-                    let stepped = latents[k] + dt * v_pred[k];
-                    let proper = if i + 1 < self.steps { s_next * noise[k] + (1.0 - s_next) * image_latents[k] } else { image_latents[k] };
-                    latents[k] = inv_m * proper + m * stepped;
-                }
-            }
-        }
-        cpu.vae.decode(&latents, lh, lw)
+        self.run_flow_match(
+            mask_lat,
+            size,
+            seed,
+            || cpu.vae.encode(rgb_neg1_1, size.0, size.1),
+            |combined, lh, lw, sigma| cpu.transformer.step(combined, lh, lw, sigma),
+            |latents, lh, lw| cpu.vae.decode(latents, lh, lw),
+        )
     }
 }
 
@@ -442,7 +441,7 @@ impl InpaintProvider for Flux2Klein {
                 if accel.closing() {
                     return Err(Error::Model("LightCraft is closing".into()));
                 }
-                match self.run_gpu_pass(accel.as_ref(), &rgb_neg1_1, &mask_lat, w, h, seed) {
+                match self.run_gpu_pass(accel.as_ref(), &rgb_neg1_1, &mask_lat, (w, h), seed) {
                     Ok(out) => Some(out),
                     Err(why) => {
                         log::warn!("ai-inpaint: GPU failed ({why}); falling back to CPU");
@@ -458,7 +457,7 @@ impl InpaintProvider for Flux2Klein {
 
         let rgb_chw = match gpu_try {
             Some(out) => out,
-            None => self.run_cpu_pass(&rgb_neg1_1, &mask_lat, w, h, seed)?,
+            None => self.run_cpu_pass(&rgb_neg1_1, &mask_lat, (w, h), seed)?,
         };
         Ok(InpaintOutput { rgb_chw, width: w, height: h })
     }

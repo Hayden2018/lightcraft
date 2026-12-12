@@ -477,9 +477,7 @@ impl SafetensorsFile {
     }
 }
 
-/// Validate a model file's safetensors header without reading all 4 GB into memory.
-pub fn validate_transformer_header(path: &Path) -> Result<()> {
-    let st = SafetensorsFile::open(path)?;
+fn validate_transformer(st: &SafetensorsFile) -> Result<()> {
     let cfg = Flux2Config::KLEIN_4B;
     for (k, shape) in [
         ("img_in.weight", vec![cfg.hidden_dim, cfg.in_channels]),
@@ -496,13 +494,19 @@ pub fn validate_transformer_header(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validate a model file's safetensors header without reading all 4 GB into memory.
+pub fn validate_transformer_header(path: &Path) -> Result<()> {
+    let st = SafetensorsFile::open(path)?;
+    validate_transformer(&st)
+}
+
 /// Inspect a `.safetensors` header (without reading tensor payloads) and return which FLUX.2-klein
 /// model filename it corresponds to (`TRANSFORMER_FILE`, `VAE_FILE`, or `EMBED_FILE`).
 pub fn classify_model_file(path: &Path) -> Result<&'static str> {
     let st = SafetensorsFile::open(path)?;
     let cfg = Flux2Config::KLEIN_4B;
     if st.has("img_in.weight") && st.has("double_blocks.0.img_attn.qkv.weight") {
-        validate_transformer_header(path)?;
+        validate_transformer(&st)?;
         return Ok(crate::TRANSFORMER_FILE);
     }
     if st.has("bn.running_mean") && st.has("encoder.conv_in.weight") && st.has("decoder.conv_out.weight") {

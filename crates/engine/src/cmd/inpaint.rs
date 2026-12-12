@@ -8,7 +8,7 @@ use lightcraft_geom::Point;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, has_active, str_param};
-use crate::inpaint::{self, Inpainter, LICENSE_NAME, LICENSE_URL, MODEL_BYTES, MODEL_SHA256, RunOn};
+use crate::inpaint::{Inpainter, LICENSE_NAME, LICENSE_URL, MODEL_BYTES, MODEL_SHA256, RunOn};
 use crate::{Result, Session};
 
 const SPOT_SIZE: (f64, f64) = (0.002, 0.25);
@@ -94,14 +94,7 @@ fn spot_ai_remove(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(crate::EngineError::Other("AI Remove is not available in this build".into()));
     }
     if !s.inpainter.installed() {
-        let dir_hint = s.inpainter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-        return Err(crate::EngineError::ModelMissing {
-            model: crate::AiModel::Flux2Klein,
-            msg: format!(
-                "{}. Place flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors (~3.96 GiB, {LICENSE_NAME}) in {dir_hint}.",
-                inpaint::NOT_INSTALLED
-            ),
-        });
+        return Err(s.inpainter.missing_model_error());
     }
     let d_def = Spot::default();
     let feather = f64_or(p, "feather", 25.0).clamp(0.0, 100.0);

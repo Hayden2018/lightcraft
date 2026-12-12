@@ -22,7 +22,7 @@ use crate::geometry::Frame;
 pub mod ai;
 mod pinned;
 
-pub use ai::{AiCompositeCtx, AiPatch, AiPatches, CropTransfer, ai_spot_box, apply_ai_spot, finish_ai_patch, rasterize_spot_mask, spot_norm_bounds};
+pub use ai::{AiCompositeCtx, AiPatch, AiPatches, CropTransfer, ai_spot_box, apply_ai_spot, rasterize_spot_mask, spot_norm_bounds};
 
 /// How Heal and Remove spots blend their source in, and how every spot reads it: chosen by the
 /// photo's process (`docs/process-versions.md`), so a photo keeps its look until it is updated.

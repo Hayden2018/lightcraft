@@ -7,8 +7,6 @@
 
 pub mod cache;
 #[cfg(feature = "ai-inpaint")]
-mod download;
-#[cfg(feature = "ai-inpaint")]
 pub(crate) mod worker;
 
 use std::collections::{HashMap, HashSet};
@@ -27,11 +25,28 @@ use crate::activity::Cancel;
 use crate::media::{SourceLevel, SourceRef};
 
 /// Combined download size of the pinned FLUX.2-klein-4B FP8 model files (~3.96 GiB).
+#[cfg(feature = "ai-inpaint")]
+pub const MODEL_BYTES: u64 = lightcraft_ai_inpaint::fetch::TOTAL_MODEL_BYTES;
+#[cfg(not(feature = "ai-inpaint"))]
 pub const MODEL_BYTES: u64 = 4_070_624_520 + 168_120_878 + 15_729_104;
+
 /// Exact byte length of `flux-2-klein-4b-fp8.safetensors`.
+#[cfg(feature = "ai-inpaint")]
+const TRANSFORMER_BYTES: u64 = lightcraft_ai_inpaint::fetch::TRANSFORMER_SIZE;
+#[cfg(not(feature = "ai-inpaint"))]
 const TRANSFORMER_BYTES: u64 = 4_070_624_520;
+
 /// SHA-256 of `flux-2-klein-4b-fp8.safetensors`.
+#[cfg(feature = "ai-inpaint")]
+pub const MODEL_SHA256: &str = lightcraft_ai_inpaint::fetch::TRANSFORMER_SHA256;
+#[cfg(not(feature = "ai-inpaint"))]
 pub const MODEL_SHA256: &str = "97ed34fe0567e436200f2faee3939b88f2b5d99f8af2a4dc16532c4245c0ccb6";
+
+/// Model filenames inside the FLUX.2-klein directory.
+#[cfg(feature = "ai-inpaint")]
+const MODEL_FILES: [&str; 3] = [lightcraft_ai_inpaint::TRANSFORMER_FILE, lightcraft_ai_inpaint::VAE_FILE, lightcraft_ai_inpaint::EMBED_FILE];
+#[cfg(not(feature = "ai-inpaint"))]
+const MODEL_FILES: [&str; 3] = ["flux-2-klein-4b-fp8.safetensors", "vae.safetensors", "remove_and_fill.safetensors"];
 /// Licence name shown before downloading.
 pub const LICENSE_NAME: &str = "Apache-2.0 (FLUX.2-klein-4B)";
 pub const LICENSE_URL: &str = "https://huggingface.co/black-forest-labs/FLUX.2-klein-4b-fp8/blob/main/LICENSE";
@@ -77,16 +92,7 @@ struct Settings {
 }
 
 /// Download progress status (also available without the `ai-inpaint` feature).
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
-pub struct DownloadStatus {
-    pub running: bool,
-    pub done: u64,
-    pub total: u64,
-    pub file: String,
-    pub error: Option<String>,
-    pub cancelled: bool,
-    pub finished: bool,
-}
+pub use crate::download::DownloadStatus;
 
 /// What [`Session::inpaint_poll`] did on this frame.
 #[derive(Debug, Default)]
@@ -183,7 +189,7 @@ pub struct Inpainter {
     #[cfg(feature = "ai-inpaint")]
     worker: worker::Worker,
     #[cfg(feature = "ai-inpaint")]
-    download: download::Downloader,
+    download: crate::download::Downloader,
     #[cfg(feature = "ai-inpaint")]
     results: (std::sync::mpsc::Sender<worker::Outcome>, std::sync::mpsc::Receiver<worker::Outcome>),
 }
@@ -205,7 +211,7 @@ impl Default for Inpainter {
             #[cfg(feature = "ai-inpaint")]
             worker: worker::Worker::default(),
             #[cfg(feature = "ai-inpaint")]
-            download: download::Downloader::default(),
+            download: crate::download::Downloader::default(),
             #[cfg(feature = "ai-inpaint")]
             results: std::sync::mpsc::channel(),
         }
@@ -290,16 +296,7 @@ impl Inpainter {
     pub fn download_status(&self) -> DownloadStatus {
         #[cfg(feature = "ai-inpaint")]
         {
-            let s = self.download.status();
-            DownloadStatus {
-                running: s.running,
-                done: s.done,
-                total: s.total,
-                file: s.file,
-                error: s.error,
-                cancelled: s.cancelled,
-                finished: s.finished,
-            }
+            self.download.status()
         }
         #[cfg(not(feature = "ai-inpaint"))]
         DownloadStatus::default()
@@ -312,13 +309,22 @@ impl Inpainter {
         false
     }
 
+    /// Typed missing-model error naming the required FLUX.2-klein files and configured folder.
+    pub(crate) fn missing_model_error(&self) -> crate::EngineError {
+        let dir_hint = self.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+        crate::EngineError::ModelMissing {
+            model: crate::AiModel::Flux2Klein,
+            msg: format!(
+                "{NOT_INSTALLED}. Place {}, {}, and {} (~3.96 GiB, {LICENSE_NAME}) in {dir_hint}.",
+                MODEL_FILES[0], MODEL_FILES[1], MODEL_FILES[2]
+            ),
+        }
+    }
+
     /// Stable model tag used in `.lcinp` cache keys (recomputed if the transformer file size changes).
     pub(crate) fn model_tag(&mut self) -> String {
         let Some(dir) = &self.dir else { return "flux2-klein".into() };
-        #[cfg(feature = "ai-inpaint")]
-        let file = dir.join(lightcraft_ai_inpaint::TRANSFORMER_FILE);
-        #[cfg(not(feature = "ai-inpaint"))]
-        let file = dir.join("flux-2-klein-4b-fp8.safetensors");
+        let file = dir.join(MODEL_FILES[0]);
         let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         if len == 0 {
             return "flux2-klein".into();
@@ -521,14 +527,16 @@ impl Session {
             if mirrors.is_empty() {
                 return Err("no download mirror is configured for the AI Remove model".into());
             }
-            self.inpainter.download.start(
-                lightcraft_ai_inpaint::fetch::FLUX2_KLEIN_FILES,
+            self.inpainter.download.start(crate::download::StartSpec {
+                thread_name: "lc-inpaint-dl",
+                log_label: "FLUX.2-klein",
+                files: lightcraft_ai_inpaint::fetch::FLUX2_KLEIN_FILES,
                 mirrors,
                 dir,
-                lightcraft_ai_inpaint::fetch::options(),
-                &self.activity,
-                "Downloading AI Remove model (FLUX.2-klein-4B FP8)",
-            )
+                opts: lightcraft_ai_inpaint::fetch::options(),
+                activity: &self.activity,
+                detail: "Downloading AI Remove model (FLUX.2-klein-4B FP8)",
+            })
         }
     }
 
@@ -566,9 +574,8 @@ impl Session {
     /// Remove the installed FLUX.2-klein model files (existing `.lcinp` patches stay cached).
     pub fn inpaint_remove_model(&mut self) -> Result<bool, String> {
         let Some(dir) = &self.inpainter.dir else { return Ok(false) };
-        let names = ["flux-2-klein-4b-fp8.safetensors", "vae.safetensors", "remove_and_fill.safetensors"];
         let mut removed = false;
-        for name in names {
+        for name in MODEL_FILES {
             let file = dir.join(name);
             if file.is_file() {
                 std::fs::remove_file(&file).map_err(|e| e.to_string())?;
@@ -588,13 +595,7 @@ impl Session {
             return Err(crate::EngineError::Other("AI Remove is not available in this build".into()));
         }
         if !self.inpainter.installed() {
-            let dir_hint = self.inpainter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-            return Err(crate::EngineError::ModelMissing {
-                model: crate::AiModel::Flux2Klein,
-                msg: format!(
-                    "{NOT_INSTALLED}. Place flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors (~3.96 GiB, {LICENSE_NAME}) in {dir_hint}."
-                ),
-            });
+            return Err(self.inpainter.missing_model_error());
         }
         #[cfg(feature = "ai-inpaint")]
         {

@@ -1,8 +1,6 @@
 //! Non-destructive AI object removal (inpainting) pipeline helpers:
 //! - Invertible scene-linear Rec.2020 ↔ sRGB HDR transfer (`CropTransfer`) so the AI inpainting
 //!   model runs on natural `[0, 1]` sRGB without clipping sky/specular highlights `> 1.0`.
-//! - Log-domain Laplace boundary pinning (`membrane_fill`) and surrounding-ring grain matching
-//!   (`finish_ai_patch`) so high-ISO RAW patches blend seamlessly at 100% zoom.
 //! - Fast resolution-independent compositing (`apply_ai_spot`) of cached pre-WB linear Rec.2020
 //!   patches for both brushed and `SegMask`-backed `SpotMode::AiRemove` spots, keeping post-removal
 //!   WB/exposure/tone/crop/opacity/feather edits instant.
@@ -10,22 +8,17 @@
 use std::sync::Arc;
 
 use lightcraft_color::transfer::{linear_to_srgb, srgb_to_linear};
-use lightcraft_color::{REC2020, SRGB, luminance_2020};
+use lightcraft_color::{REC2020, SRGB};
 use lightcraft_develop::{SegMask, Spot};
 use lightcraft_geom::Point;
-use lightcraft_raster::blur::gaussian;
-use lightcraft_raster::{Plane, Rgb32f};
+use lightcraft_raster::Rgb32f;
 
 use crate::geometry::Frame;
 
-const LOG_FLOOR: f32 = 1.0 / 4096.0;
-const DETAIL_SIGMA: f32 = 1.5;
 const SHOULDER_KNEE: f32 = 0.85;
-const GRAIN_MIN_SIGMA: f32 = 0.008;
-const MIN_RING_SAMPLES: usize = 32;
 
-/// A cached scene-linear Rec.2020 (pre-WB) AI removal crop patch, already boundary-pinned
-/// and grain-matched in transformed normalized photo coordinates.
+/// A cached scene-linear Rec.2020 (pre-WB) AI removal crop patch in transformed normalized photo
+/// coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AiPatch {
     /// Normalized bounding box `[x0, y0, x1, y1]` in transformed image space (`Frame::norm_to_out`).
@@ -185,251 +178,6 @@ fn mul3(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
         m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
     ]
-}
-
-#[inline]
-fn log_enc(v: f32) -> f32 {
-    (v.max(0.0) + LOG_FLOOR).ln()
-}
-
-#[inline]
-fn log_dec(v: f32) -> f32 {
-    (v.exp() - LOG_FLOOR).max(0.0)
-}
-
-/// Apply log-domain Laplace boundary pinning and surrounding-ring grain matching to a filled
-/// scene-linear Rec.2020 crop. Outside `mask >= 0.5` pixels remain `original`.
-pub fn finish_ai_patch(original: &Rgb32f, filled: &Rgb32f, mask: &[f32]) -> Rgb32f {
-    let (w, h) = (original.width, original.height);
-    let n = w * h;
-    if filled.width != w || filled.height != h || mask.len() != n || n == 0 {
-        return filled.clone();
-    }
-    let cover: Vec<bool> = mask.iter().map(|m| *m >= 0.5).collect();
-    let Some(sub) = sub_box(&cover, w, h) else {
-        return original.clone();
-    };
-    let source_log: [Vec<f32>; 3] = std::array::from_fn(|c| filled.data.iter().map(|p| log_enc(p[c])).collect());
-    let edge = edge_ratio(original, &source_log, &cover);
-    let fill = solve_membrane(&cover, &edge, w, h, &sub);
-
-    let mut out = original.data.clone();
-    for yy in 0..sub.h {
-        for xx in 0..sub.w {
-            let i = (sub.y + yy) * w + sub.x + xx;
-            if !cover[i] {
-                continue;
-            }
-            let j = (yy * sub.w + xx) * 3;
-            let v: [f32; 3] = std::array::from_fn(|c| log_dec(source_log[c][i] + fill.get(j + c).copied().unwrap_or(0.0)));
-            if v.iter().all(|c| c.is_finite()) {
-                out[i] = v;
-            }
-        }
-    }
-
-    // Surrounding-ring grain matching (zero-mean deterministic sensor noise in log luminance).
-    if let Some(add_sigma) = missing_grain_sigma(original, &out, &cover, &sub) {
-        for yy in 0..sub.h {
-            for xx in 0..sub.w {
-                let (x, y) = (sub.x + xx, sub.y + yy);
-                let i = y * w + x;
-                if !cover[i] {
-                    continue;
-                }
-                let g = det_gaussian(x, y) * add_sigma;
-                let factor = g.exp();
-                let p = out[i];
-                out[i] = [(p[0] * factor).max(0.0), (p[1] * factor).max(0.0), (p[2] * factor).max(0.0)];
-            }
-        }
-    }
-    Rgb32f { width: w, height: h, data: out }
-}
-
-struct SubBox {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-}
-
-fn sub_box(cover: &[bool], w: usize, h: usize) -> Option<SubBox> {
-    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
-    for (i, &c) in cover.iter().enumerate() {
-        if c {
-            let (x, y) = (i % w, i / w);
-            x0 = x0.min(x);
-            y0 = y0.min(y);
-            x1 = x1.max(x);
-            y1 = y1.max(y);
-        }
-    }
-    if x0 == usize::MAX {
-        return None;
-    }
-    let (x, y) = (x0.saturating_sub(1), y0.saturating_sub(1));
-    Some(SubBox { x, y, w: (x1 + 2).min(w) - x, h: (y1 + 2).min(h) - y })
-}
-
-fn edge_ratio(orig: &Rgb32f, src_log: &[Vec<f32>; 3], cover: &[bool]) -> [Vec<f32>; 3] {
-    let (w, h) = (orig.width, orig.height);
-    let outside = Plane { width: w, height: h, data: cover.iter().map(|c| if *c { 0.0 } else { 1.0 }).collect() };
-    let weight = gaussian(&outside, DETAIL_SIGMA);
-    std::array::from_fn(|c| {
-        let ratio = Plane {
-            width: w,
-            height: h,
-            data: orig.data.iter().zip(&src_log[c]).zip(cover).map(|((t, s), inside)| if *inside { 0.0 } else { log_enc(t[c]) - s }).collect(),
-        };
-        let blurred = gaussian(&ratio, DETAIL_SIGMA);
-        blurred.data.iter().zip(&weight.data).map(|(v, m)| v / m.max(1e-4)).collect()
-    })
-}
-
-fn touches_cover(cover: &[bool], w: usize, h: usize, x: usize, y: usize) -> bool {
-    let i = y * w + x;
-    (x > 0 && cover[i - 1]) || (x + 1 < w && cover[i + 1]) || (y > 0 && cover[i - w]) || (y + 1 < h && cover[i + w])
-}
-
-const MEMBRANE_MAX_SIDE: usize = 128;
-
-fn solve_membrane(cover: &[bool], edge: &[Vec<f32>; 3], w: usize, h: usize, sub: &SubBox) -> Vec<f32> {
-    if sub.w <= MEMBRANE_MAX_SIDE && sub.h <= MEMBRANE_MAX_SIDE {
-        let mut field = vec![0.0f32; sub.w * sub.h * 3];
-        let mut unknown = vec![true; sub.w * sub.h];
-        for yy in 0..sub.h {
-            for xx in 0..sub.w {
-                let (x, y) = (sub.x + xx, sub.y + yy);
-                if cover[y * w + x] || !touches_cover(cover, w, h, x, y) {
-                    continue;
-                }
-                let j = yy * sub.w + xx;
-                unknown[j] = false;
-                for (c, e) in edge.iter().enumerate() {
-                    field[j * 3 + c] = e[y * w + x];
-                }
-            }
-        }
-        return lightcraft_inpaint::membrane_fill(sub.w, sub.h, 3, &field, &unknown);
-    }
-
-    // Harmonic membranes are smooth inside the hole: solve on a bounded <=128 px grid (fast and
-    // fully converged) and bilinearly upsample back to (sub.w, sub.h).
-    let scale = MEMBRANE_MAX_SIDE as f64 / sub.w.max(sub.h) as f64;
-    let mw = ((sub.w as f64 * scale).round() as usize).clamp(4, MEMBRANE_MAX_SIDE);
-    let mh = ((sub.h as f64 * scale).round() as usize).clamp(4, MEMBRANE_MAX_SIDE);
-    let mut sum = vec![[0.0f32; 3]; mw * mh];
-    let mut cnt = vec![0u32; mw * mh];
-    for yy in 0..sub.h {
-        let my = ((yy * mh) / sub.h).min(mh - 1);
-        for xx in 0..sub.w {
-            let (x, y) = (sub.x + xx, sub.y + yy);
-            if cover[y * w + x] || !touches_cover(cover, w, h, x, y) {
-                continue;
-            }
-            let mx = ((xx * mw) / sub.w).min(mw - 1);
-            let idx = my * mw + mx;
-            cnt[idx] += 1;
-            for (c, e) in edge.iter().enumerate() {
-                sum[idx][c] += e[y * w + x];
-            }
-        }
-    }
-    let mut field = vec![0.0f32; mw * mh * 3];
-    let mut unknown = vec![true; mw * mh];
-    for i in 0..mw * mh {
-        if cnt[i] > 0 {
-            unknown[i] = false;
-            let inv = 1.0 / cnt[i] as f32;
-            for c in 0..3 {
-                field[i * 3 + c] = sum[i][c] * inv;
-            }
-        }
-    }
-    let coarse = lightcraft_inpaint::membrane_fill(mw, mh, 3, &field, &unknown);
-    let mut out = vec![0.0f32; sub.w * sub.h * 3];
-    for yy in 0..sub.h {
-        let v = ((yy as f64 + 0.5) / sub.h as f64) * mh as f64 - 0.5;
-        let y0 = v.floor().clamp(0.0, (mh - 1) as f64) as usize;
-        let y1 = (y0 + 1).min(mh - 1);
-        let fy = (v - y0 as f64).clamp(0.0, 1.0) as f32;
-        for xx in 0..sub.w {
-            let u = ((xx as f64 + 0.5) / sub.w as f64) * mw as f64 - 0.5;
-            let x0 = u.floor().clamp(0.0, (mw - 1) as f64) as usize;
-            let x1 = (x0 + 1).min(mw - 1);
-            let fx = (u - x0 as f64).clamp(0.0, 1.0) as f32;
-            let dst = (yy * sub.w + xx) * 3;
-            for c in 0..3 {
-                let p00 = coarse[(y0 * mw + x0) * 3 + c];
-                let p10 = coarse[(y0 * mw + x1) * 3 + c];
-                let p01 = coarse[(y1 * mw + x0) * 3 + c];
-                let p11 = coarse[(y1 * mw + x1) * 3 + c];
-                let top = p00 + (p10 - p00) * fx;
-                let bot = p01 + (p11 - p01) * fx;
-                out[dst + c] = top + (bot - top) * fy;
-            }
-        }
-    }
-    out
-}
-
-fn missing_grain_sigma(orig: &Rgb32f, pinned: &[[f32; 3]], cover: &[bool], sub: &SubBox) -> Option<f32> {
-    let (w, h) = (orig.width, orig.height);
-    let fine_of = |px: &[[f32; 3]]| {
-        let l = Plane { width: w, height: h, data: px.iter().map(|c| log_enc(luminance_2020(*c))).collect() };
-        let base = gaussian(&l, DETAIL_SIGMA);
-        l.data.iter().zip(&base.data).map(|(v, b)| (v - b).abs()).collect::<Vec<f32>>()
-    };
-    let f_orig = fine_of(&orig.data);
-    let f_pin = fine_of(pinned);
-    let margin = 14usize;
-    let rx0 = sub.x.saturating_sub(margin);
-    let ry0 = sub.y.saturating_sub(margin);
-    let rx1 = (sub.x + sub.w + margin).min(w);
-    let ry1 = (sub.y + sub.h + margin).min(h);
-    let mut ring = Vec::new();
-    let mut inside = Vec::new();
-    for y in ry0..ry1 {
-        for x in rx0..rx1 {
-            let i = y * w + x;
-            if cover[i] {
-                inside.push(f_pin[i]);
-            } else {
-                ring.push(f_orig[i]);
-            }
-        }
-    }
-    let mad_to_sigma = 1.4826f32;
-    let s_ring = median(ring)? * mad_to_sigma;
-    let s_in = median(inside).unwrap_or(0.0) * mad_to_sigma;
-    if s_ring <= GRAIN_MIN_SIGMA || s_ring <= s_in * 1.15 {
-        return None;
-    }
-    Some((s_ring * s_ring - s_in * s_in).max(0.0).sqrt().min(0.18))
-}
-
-fn median(mut v: Vec<f32>) -> Option<f32> {
-    if v.len() < MIN_RING_SAMPLES {
-        return None;
-    }
-    let mid = v.len() / 2;
-    let (_, m, _) = v.select_nth_unstable_by(mid, f32::total_cmp);
-    let m = *m;
-    m.is_finite().then_some(m)
-}
-
-/// Deterministic zero-mean unit-variance approximate Gaussian (Irwin-Hall sum of 4 uniforms).
-fn det_gaussian(x: usize, y: usize) -> f32 {
-    let mut sum = 0.0f32;
-    for s in 0..4u32 {
-        let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263) ^ s.wrapping_mul(2_246_822_519);
-        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-        h ^= h >> 16;
-        sum += (f64::from(h) / f64::from(u32::MAX)) as f32;
-    }
-    // sum in [0, 4], mean 2.0, std = sqrt(4 / 12) = 1/sqrt(3)
-    (sum - 2.0) * 1.732_050_8
 }
 
 /// Normalized bounding box `[x0, y0, x1, y1]` of an AI Remove spot in transformed photo space.
@@ -690,6 +438,16 @@ pub struct AiCompositeCtx<'a> {
     pub wb: Option<[[f32; 3]; 3]>,
 }
 
+#[inline]
+fn blend_patch_pixel(img: &mut Rgb32f, px: usize, py: usize, np: Point, a: f32, patch: &AiPatch, wb: Option<&[[f32; 3]; 3]>) {
+    let mut v = patch.sample_norm(np.x, np.y);
+    if let Some(m) = wb {
+        v = mul3(m, v);
+    }
+    let t = img.get(px, py);
+    img.set(px, py, [t[0] + (v[0] - t[0]) * a, t[1] + (v[1] - t[1]) * a, t[2] + (v[2] - t[2]) * a].map(|c| c.max(0.0)));
+}
+
 /// Composite a cached pre-WB linear Rec.2020 `patch` for one `SpotMode::AiRemove` spot onto `img`
 /// (whose pixel `(0, 0)` corresponds to output pixel `ctx.origin` in a `full_w × full_h` render).
 pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, patch: &AiPatch) {
@@ -722,12 +480,7 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
                 if a <= 1e-4 {
                     continue;
                 }
-                let mut v = patch.sample_norm(np.x, np.y);
-                if let Some(m) = &ctx.wb {
-                    v = mul3(m, v);
-                }
-                let t = img.get(x - ox, y - oy);
-                img.set(x - ox, y - oy, [t[0] + (v[0] - t[0]) * a, t[1] + (v[1] - t[1]) * a, t[2] + (v[2] - t[2]) * a].map(|c| c.max(0.0)));
+                blend_patch_pixel(img, x - ox, y - oy, np, a, patch, ctx.wb.as_ref());
             }
         }
         return;
@@ -760,19 +513,14 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
                 continue;
             }
             let np = to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-            let mut v = patch.sample_norm(np.x, np.y);
-            if let Some(m) = &ctx.wb {
-                v = mul3(m, v);
-            }
-            let t = img.get(x - ox, y - oy);
-            img.set(x - ox, y - oy, [t[0] + (v[0] - t[0]) * a, t[1] + (v[1] - t[1]) * a, t[2] + (v[2] - t[2]) * a].map(|c| c.max(0.0)));
+            blend_patch_pixel(img, x - ox, y - oy, np, a, patch, ctx.wb.as_ref());
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AiCompositeCtx, AiPatch, CropTransfer, apply_ai_spot, finish_ai_patch};
+    use super::{AiCompositeCtx, AiPatch, CropTransfer, apply_ai_spot};
     use crate::geometry::Frame;
     use lightcraft_develop::{DevelopSettings, SegMask, Spot, SpotMode};
     use lightcraft_geom::Point;
@@ -807,25 +555,6 @@ mod tests {
         let wide = Rgb32f::filled(4, 4, [0.01, 0.85, 0.90]);
         let wide_dec = xfer.decode_chw(&xfer.encode_chw(&wide), 4, 4);
         assert!(wide_dec.data.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)));
-    }
-
-    #[test]
-    fn boundary_pinning_removes_exposure_step_across_hole() {
-        let (w, h) = (64, 64);
-        let orig = Rgb32f::from_fn(w, h, |_, _| [0.30, 0.25, 0.20]);
-        // Model output has a 20% brighter exposure step everywhere
-        let filled = Rgb32f::from_fn(w, h, |_, _| [0.36, 0.30, 0.24]);
-        let mut mask = vec![0.0f32; w * h];
-        for y in 20..44 {
-            for x in 20..44 {
-                mask[y * w + x] = 1.0;
-            }
-        }
-        let pinned = finish_ai_patch(&orig, &filled, &mask);
-        let center = pinned.get(32, 32);
-        for c in 0..3 {
-            assert!((center[c] - orig.get(0, 0)[c]).abs() < 5e-3, "step not pinned: {center:?}");
-        }
     }
 
     #[test]
@@ -923,24 +652,6 @@ mod tests {
         }
         let mask = super::rasterize_spot_mask(&spot, &frame, w, h, ppl, [0, 0, w, h]);
         assert_eq!(mask[(64 + 13) * w + 64], 1.0);
-    }
-
-    #[test]
-    fn boundary_pinning_converges_on_large_holes_above_membrane_cap() {
-        let (w, h) = (200, 200);
-        let orig = Rgb32f::filled(w, h, [0.25, 0.30, 0.35]);
-        let filled = Rgb32f::filled(w, h, [0.35, 0.42, 0.49]);
-        let mut mask = vec![0.0f32; w * h];
-        for y in 20..180 {
-            for x in 20..180 {
-                mask[y * w + x] = 1.0;
-            }
-        }
-        let pinned = finish_ai_patch(&orig, &filled, &mask);
-        let center = pinned.get(100, 100);
-        for c in 0..3 {
-            assert!((center[c] - orig.get(0, 0)[c]).abs() < 1e-2, "large hole step not pinned: {center:?}");
-        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Background AI Remove worker thread: loads FLUX.2-klein-4B FP8 on demand (GPU via `lightcraft-gpu`
 //! wgpu or macOS Metal, CPU fallback), unloads after 10 minutes idle, runs adaptive HDR crop
-//! inpainting with boundary pinning and grain matching, and writes `.lcinp` cache files.
+//! inpainting, and writes `.lcinp` cache files.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -287,7 +287,7 @@ pub fn compute_spot_patch(
     let sw = sx1 - sx0;
     let sh = sy1 - sy0;
 
-    // Expand to a square-ish context window (3× spot max side, >= +128 px, >= 768 px when frame
+    // Expand to a square-ish context window (3× spot max side, >= +128 px, >= 512 px when frame
     // allows, aspect <= 1.35:1) so FLUX.2-klein always sees rich surrounding scene geometry.
     let base = sw.max(sh);
     let side = (((base as f64) * CONTEXT_SCALE).ceil() as usize).max(base + 2 * MIN_MARGIN_PX).max(MIN_CROP_SIDE).min(fw.max(fh));
@@ -579,7 +579,7 @@ mod tests {
 
         // 1) Standard 1:1 crop (1200x800, sign 80x80 inside brush r=66 px, feather=50)
         // 2) Small photo needing edge-clamp padding (300x300, sign 50x50 inside r=42 px)
-        // 3) Oversized >1024 crop needing downscaling (2400x1600, sign 440x440 inside r=336 px)
+        // 3) Oversized >768 crop needing downscaling (2400x1600, sign 440x440 inside r=336 px)
         for (fw, fh, box_half, size) in [(1200usize, 800usize, 40usize, 0.055), (300, 300, 25, 0.14), (2400, 1600, 220, 0.14)] {
             let mut img = Rgb32f::filled(fw, fh, sky);
             for y in (fh / 2 - box_half)..(fh / 2 + box_half) {

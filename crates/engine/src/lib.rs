@@ -36,6 +36,7 @@ pub mod devices;
 pub mod disk_space;
 pub mod display;
 pub mod doc_path;
+pub(crate) mod download;
 mod errors;
 pub mod export;
 pub mod face_download;

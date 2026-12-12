@@ -12,6 +12,8 @@ use lightcraft_develop::{DevelopSettings, Spot};
 use lightcraft_pipeline::spots::AiPatch;
 use lightcraft_preview::Hasher128;
 
+use crate::aidefringe::{f16_bits, f16_value, fnv};
+
 /// Subfolder inside the library directory holding cached AI removal patches.
 pub const DIR: &str = "inpaint";
 /// Cache algorithm/format version; bump to invalidate cached patches cleanly.
@@ -155,35 +157,6 @@ pub fn read_patch(path: &Path, key: u64) -> Option<AiPatch> {
         data.push(rgb);
     }
     Some(AiPatch { rect, width, height, data })
-}
-
-fn fnv(b: &[u8]) -> u64 {
-    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3))
-}
-
-fn f16_bits(v: f32) -> u16 {
-    let b = v.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let e = ((b >> 23) & 0xff) as i32 - 127 + 15;
-    let m = b & 0x7f_ffff;
-    if v.is_nan() || e >= 31 {
-        return sign | 0x7bff;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        let m = (m | 0x80_0000) >> (1 - e);
-        return sign | ((m + 0x1000) >> 13) as u16;
-    }
-    let r = (((e as u32) << 10) | (m >> 13)) + ((m >> 12) & 1);
-    sign | r.min(0x7bff) as u16
-}
-
-fn f16_value(b: u16) -> f32 {
-    let (sign, e, m) = (b >> 15, i32::from((b >> 10) & 31), f32::from(b & 1023));
-    let v = if e == 0 { m / 1024.0 * 2f32.powi(-14) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
-    if sign == 1 { -v } else { v }
 }
 
 #[cfg(test)]
