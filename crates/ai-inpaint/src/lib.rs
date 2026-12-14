@@ -101,13 +101,36 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
+    Ok(hex_digest(&hasher.finalize()))
+}
+
+/// Stream-copy `src` to `dst` while computing its SHA-256 hex digest in a single read pass.
+pub fn copy_and_sha256(src: &Path, dst: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+    }
+    writer.flush()?;
+    Ok(hex_digest(&hasher.finalize()))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    Ok(hex)
+    hex
 }
 
 /// Provider-agnostic inpainting request (sRGB `[0, 1]` CHW + binary mask `[H, W]`).
@@ -475,6 +498,20 @@ mod tests {
         assert_eq!(snapped_size(1200, 800, 768), (768, 512));
         assert_eq!(snapped_size(300, 200, 768), (304, 208));
         assert_eq!(snapped_size(64, 64, 768), (128, 128));
+    }
+
+    #[test]
+    fn copy_and_sha256_matches_streaming_digest() {
+        let dir = std::env::temp_dir().join(format!("lc-ai-inpaint-copy-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        let payload: Vec<u8> = (0..150_000usize).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+        let copied_sha = super::copy_and_sha256(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert_eq!(copied_sha, super::sha256_file(&src).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -13,9 +13,9 @@ use crate::{Result, Session};
 
 const SPOT_SIZE: (f64, f64) = (0.002, 0.25);
 
-fn mask_to_seg(s: &Session, id: lightcraft_catalog::PhotoId, mask_id: u32) -> Result<(SegMask, Point)> {
-    let d = s.develop_of(id).ok_or_else(|| bad("spot.aiRemove", "no such photo"))?;
-    let mask = d.masks.iter().find(|m| m.id == mask_id).ok_or_else(|| bad("spot.aiRemove", "no such mask"))?;
+fn mask_to_seg(s: &mut Session, id: lightcraft_catalog::PhotoId, mask_id: u32) -> Result<(SegMask, Point)> {
+    let d = s.develop_of(id).ok_or_else(|| bad("spot.aiRemove", "no such photo"))?.clone();
+    let mask = d.masks.iter().find(|m| m.id == mask_id).ok_or_else(|| bad("spot.aiRemove", "no such mask"))?.clone();
     // Prefer an existing SAM 3 SegMask directly when the mask has a single non-inverted Object/Prompt component.
     if !mask.invert
         && mask.components.len() == 1
@@ -34,21 +34,43 @@ fn mask_to_seg(s: &Session, id: lightcraft_catalog::PhotoId, mask_id: u32) -> Re
         let center = seg_centroid(&seg).unwrap_or(Point::new(0.5, 0.5));
         return Ok((seg, center));
     }
-    // General fallback: evaluate the mask's full alpha grid at 256×256 and convert to SegMask logits.
-    let p = s.catalog.photo(id).ok_or_else(|| bad("spot.aiRemove", "no such photo"))?;
-    let (w, h) = (usize::try_from(p.width.max(1)).unwrap_or(256).min(256), usize::try_from(p.height.max(1)).unwrap_or(256).min(256));
-    let side = w.max(h).clamp(64, 256);
-    let dummy_src = lightcraft_raster::Rgb32f::new(side, side);
-    let dummy_log = lightcraft_raster::Plane::new(side, side);
-    let frame = lightcraft_pipeline::geometry::Frame::new(side, side, &d, false);
-    let alpha = lightcraft_pipeline::masks::evaluate_one(mask, &frame, side, side, &dummy_src, &dummy_log, 0.0, None);
+    // General fallback: evaluate the mask on the real photo in canonical uncropped, unflipped
+    // oriented space (preserving aspect ratio, lens/perspective warp, white-balanced pixels,
+    // log-luminance, and embedded mattes) and resample onto a square SegMask logit grid.
+    let p = s.catalog.photo(id).ok_or_else(|| bad("spot.aiRemove", "no such photo"))?.clone();
+    let (src_img, info) = match s.media.source_ref(&p, crate::media::SourceLevel::Preview).load_source() {
+        Ok(decoded) => {
+            let info = decoded.info_or(crate::media::source_info(&p));
+            (decoded.image, info)
+        }
+        Err(_) => {
+            let pw = usize::try_from(p.width.max(1)).unwrap_or(256).min(256);
+            let ph = usize::try_from(p.height.max(1)).unwrap_or(256).min(256);
+            (std::sync::Arc::new(lightcraft_raster::Rgb32f::new(pw, ph)), crate::media::source_info(&p))
+        }
+    };
+    let alpha = lightcraft_pipeline::evaluate_mask_canonical(&src_img, &info, &d, &mask, 256);
+    let side = alpha.width.max(alpha.height).clamp(64, 256);
     let mut logits = Vec::with_capacity(side * side);
     let mut sx = 0.0f64;
     let mut sy = 0.0f64;
     let mut count = 0.0f64;
+    let (aw, ah) = (alpha.width.max(1), alpha.height.max(1));
     for y in 0..side {
+        let fy = ((y as f64 + 0.5) / side as f64) * ah as f64 - 0.5;
+        let y0 = fy.floor().clamp(0.0, (ah - 1) as f64) as usize;
+        let y1 = (y0 + 1).min(ah - 1);
+        let ty = (fy - y0 as f64).clamp(0.0, 1.0) as f32;
         for x in 0..side {
-            let a = alpha.data.get(y * side + x).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let fx = ((x as f64 + 0.5) / side as f64) * aw as f64 - 0.5;
+            let x0 = fx.floor().clamp(0.0, (aw - 1) as f64) as usize;
+            let x1 = (x0 + 1).min(aw - 1);
+            let tx = (fx - x0 as f64).clamp(0.0, 1.0) as f32;
+            let p00 = alpha.get(x0, y0);
+            let p10 = alpha.get(x1, y0);
+            let p01 = alpha.get(x0, y1);
+            let p11 = alpha.get(x1, y1);
+            let a = ((p00 + (p10 - p00) * tx) * (1.0 - ty) + (p01 + (p11 - p01) * tx) * ty).clamp(0.0, 1.0);
             let l = if a >= 0.999 {
                 8.0
             } else if a <= 0.001 {

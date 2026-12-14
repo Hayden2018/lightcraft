@@ -140,21 +140,44 @@ pub(super) fn inpaint_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, err
         );
     }
     ui.add_space(4.0);
+    const INSTALL_TASK: &str = "Installing AI Remove model";
+    let installing = app.tasks.is_running(INSTALL_TASK);
+    if installing {
+        ui.label(egui::RichText::new(crate::i18n::tr("Installing AI Remove model…")).color(t.text_dim));
+    }
     ui.horizontal_wrapped(|ui| {
-        if app.services.pick_inpaint_model.is_some()
+        if !installing
+            && app.services.pick_inpaint_model.is_some()
             && inpaint_button(ui, "button:inpaintInstallFile", "Install from File…")
             && let Some(path) = app.services.pick_inpaint_model.as_mut().and_then(|f| f().into_iter().next())
         {
-            match app.run("inpaint.model.install", json!({"path": path, "acknowledged": true})) {
-                Ok(_) => app.toast(
-                    ui.ctx(),
-                    if app.session.inpainter.installed() {
-                        crate::i18n::tr("The AI Remove model (FLUX.2-klein-4B FP8) is installed and ready.")
-                    } else {
-                        crate::i18n::tr("Model file installed. Install the remaining FLUX.2-klein files to finish setup.")
+            if let Some(dir) = app.session.inpainter.dir.clone() {
+                let src = std::path::PathBuf::from(path);
+                let spawned = crate::tasks::spawn(
+                    app,
+                    INSTALL_TASK,
+                    Some("inpaintInstall"),
+                    move || lightcraft_engine::inpaint::install_model_file(&src, &dir),
+                    |app, ctx, res| match res {
+                        Ok(_) => {
+                            app.session.inpaint_finish_install();
+                            app.toast(
+                                ctx,
+                                if app.session.inpainter.installed() {
+                                    crate::i18n::tr("The AI Remove model (FLUX.2-klein-4B FP8) is installed and ready.")
+                                } else {
+                                    crate::i18n::tr("Model file installed. Install the remaining FLUX.2-klein files to finish setup.")
+                                },
+                            );
+                        }
+                        Err(e) => app.toast_error(ctx, e),
                     },
-                ),
-                Err(e) => app.toast_error(ui.ctx(), e),
+                );
+                if let Err(e) = spawned {
+                    app.toast_error(ui.ctx(), e);
+                }
+            } else {
+                app.toast_error(ui.ctx(), "no folder is configured for the AI Remove model");
             }
         }
         if app.session.inpainter.dir.is_some()

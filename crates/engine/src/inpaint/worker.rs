@@ -86,10 +86,15 @@ impl Drop for PendingGuard {
     }
 }
 
+enum Msg {
+    Run(Box<Job>),
+    Unload,
+}
+
 #[derive(Default)]
 pub struct Worker {
     shared: Arc<Shared>,
-    tx: Mutex<Option<mpsc::Sender<Job>>>,
+    tx: Mutex<Option<mpsc::Sender<Msg>>>,
 }
 
 impl Worker {
@@ -105,28 +110,46 @@ impl Worker {
         self.shared.backend.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// Ask the worker thread (if running) to drop its loaded model so replaced or removed files
+    /// release VRAM immediately and reload cleanly on the next job.
+    pub fn unload(&self) {
+        let tx_guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = tx_guard.as_ref() {
+            let _ = tx.send(Msg::Unload);
+        }
+    }
+
     pub fn enqueue(&self, job: Job) -> Result<(), String> {
         let mut tx_guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
         self.shared.pending.fetch_add(1, Ordering::SeqCst);
-        let job = match tx_guard.as_ref() {
-            Some(tx) => match tx.send(job) {
+        let msg = match tx_guard.as_ref() {
+            Some(tx) => match tx.send(Msg::Run(Box::new(job))) {
                 Ok(()) => return Ok(()),
                 Err(e) => e.0,
             },
-            None => job,
+            None => Msg::Run(Box::new(job)),
         };
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<Msg>();
         let shared = self.shared.clone();
         if let Err(e) = std::thread::Builder::new().name("lc-ai-inpaint".into()).spawn(move || run_loop(rx, shared)) {
             self.shared.pending.fetch_sub(1, Ordering::SeqCst);
             return Err(format!("could not start AI Remove worker thread: {e}"));
         }
         *tx_guard = Some(tx.clone());
-        if tx.send(job).is_err() {
+        if tx.send(msg).is_err() {
             self.shared.pending.fetch_sub(1, Ordering::SeqCst);
             return Err("AI Remove worker exited immediately".into());
         }
         Ok(())
+    }
+
+    /// Execute `job` synchronously on the shared worker thread so exports and CLI/MCP batch calls
+    /// reuse the already-loaded VRAM model and serialize cleanly with background work.
+    pub fn run_sync(&self, mut job: Job) -> Result<AiPatch, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        job.reply = reply_tx;
+        self.enqueue(job)?;
+        reply_rx.recv().map_err(|_| "AI Remove worker exited before returning a patch".to_string())?.result
     }
 }
 
@@ -134,6 +157,7 @@ struct Loaded {
     dir: PathBuf,
     cpu: bool,
     model: Arc<Flux2Klein>,
+    fallback: Option<String>,
 }
 
 /// Load FLUX.2-klein-4B FP8 from `dir` using GPU when `!cpu` (Metal on macOS, `lightcraft-gpu` wgpu
@@ -180,11 +204,11 @@ pub fn load_model(dir: &Path, cpu: bool) -> Result<(Arc<Flux2Klein>, Option<Stri
     }
 }
 
-fn run_loop(rx: mpsc::Receiver<Job>, shared: Arc<Shared>) {
+fn run_loop(rx: mpsc::Receiver<Msg>, shared: Arc<Shared>) {
     let mut loaded: Option<Loaded> = None;
     loop {
-        let job = match rx.recv_timeout(IDLE_UNLOAD) {
-            Ok(j) => j,
+        let msg = match rx.recv_timeout(IDLE_UNLOAD) {
+            Ok(m) => m,
             Err(RecvTimeoutError::Timeout) => {
                 if loaded.take().is_some() {
                     shared.loaded.store(false, Ordering::SeqCst);
@@ -196,6 +220,16 @@ fn run_loop(rx: mpsc::Receiver<Job>, shared: Arc<Shared>) {
                 shared.loaded.store(false, Ordering::SeqCst);
                 break;
             }
+        };
+        let job = match msg {
+            Msg::Unload => {
+                if loaded.take().is_some() {
+                    shared.loaded.store(false, Ordering::SeqCst);
+                    log::info!("ai-inpaint: unloaded FLUX.2-klein model");
+                }
+                continue;
+            }
+            Msg::Run(job) => job,
         };
         let _guard = PendingGuard(shared.clone());
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| run_one(&job, &mut loaded, &shared))).unwrap_or_else(|_| {
@@ -209,16 +243,16 @@ fn run_loop(rx: mpsc::Receiver<Job>, shared: Arc<Shared>) {
 
 fn run_one(job: &Job, loaded: &mut Option<Loaded>, shared: &Shared) -> Result<AiPatch, String> {
     let need_load = loaded.as_ref().is_none_or(|l| l.dir != job.dir || l.cpu != job.cpu);
-    let mut load_fallback = None;
     if need_load {
         *loaded = None;
         shared.loaded.store(false, Ordering::SeqCst);
-        let (model, fb) = load_model(&job.dir, job.cpu)?;
-        load_fallback = fb;
-        *loaded = Some(Loaded { dir: job.dir.clone(), cpu: job.cpu, model });
+        let (model, fallback) = load_model(&job.dir, job.cpu)?;
+        *loaded = Some(Loaded { dir: job.dir.clone(), cpu: job.cpu, model, fallback });
         shared.loaded.store(true, Ordering::SeqCst);
     }
-    let model = loaded.as_ref().ok_or("model not loaded")?.model.clone();
+    let state = loaded.as_ref().ok_or("model not loaded")?;
+    let model = state.model.clone();
+    let load_fallback = state.fallback.clone();
     let t0 = Instant::now();
     let patch = compute_patch_from_source(model.as_ref(), &job.source, &job.info, &job.settings, job.spot_idx, job.prior_ai.as_deref())?;
     let elapsed_ms = t0.elapsed().as_millis() as u64;

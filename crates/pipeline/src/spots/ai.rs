@@ -713,4 +713,38 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn evaluate_mask_canonical_preserves_unflipped_coords_and_luminance_range() {
+        // Non-square 128x64 image: bright band on the canonical left (x < 32), dark elsewhere.
+        let (w, h) = (128, 64);
+        let mut src = Rgb32f::filled(w, h, [0.02, 0.02, 0.02]);
+        for y in 0..h {
+            for x in 0..32 {
+                src.set(x, y, [0.85, 0.85, 0.85]);
+            }
+        }
+        let mut ds = DevelopSettings::default();
+        ds.crop.flip_h = true;
+        ds.crop.flip_v = true;
+        let mask = lightcraft_develop::Mask {
+            id: 1,
+            name: "Bright".into(),
+            components: vec![lightcraft_develop::MaskComponent {
+                name: None,
+                shape: lightcraft_develop::MaskShape::LuminanceRange { lo: 0.5, hi: 1.0, lo_feather: 0.05, hi_feather: 0.05 },
+                op: lightcraft_develop::MaskOp::Add,
+                invert: false,
+            }],
+            invert: false,
+            visible: true,
+            on_photo: false,
+            refine: 0.0,
+            adjust: lightcraft_develop::LocalAdjustments::default(),
+        };
+        let alpha = crate::evaluate_mask_canonical(&src, &crate::SourceInfo::default(), &ds, &mask, 128);
+        assert_eq!((alpha.width, alpha.height), (128, 64), "canonical evaluation must keep photo aspect ratio");
+        assert!(alpha.get(16, 32) > 0.8, "bright left band must stay selected on the canonical left even when flipped");
+        assert!(alpha.get(112, 32) < 0.2, "dark right side must stay unselected when flipped");
+    }
 }

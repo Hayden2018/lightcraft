@@ -779,6 +779,23 @@ pub fn inpaint_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &R
     (img, plan.frame, plan.px_per_long)
 }
 
+/// Evaluate `mask` in canonical uncropped, unflipped normalized oriented space (matching
+/// [`lightcraft_develop::SegMask`] and [`inpaint_tap`]) using the photo's real white-balanced
+/// pixels, log-luminance, aspect ratio, orientation, lens/perspective warp, and embedded `mattes`.
+pub fn evaluate_mask_canonical(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, mask: &lightcraft_develop::Mask, max_edge: usize) -> Plane {
+    let effective = s.effective();
+    let req = RenderRequest { apply_crop: false, ..RenderRequest::fit(max_edge.max(1), max_edge.max(1)) };
+    let mut rendition = settings_for(&effective, &req).into_owned();
+    rendition.crop.flip_h = false;
+    rendition.crop.flip_v = false;
+    let plan = plan(src, info, &rendition, &req);
+    let mut img = plan.frame.sample(src, plan.w, plan.h);
+    lin_cpu(&mut img, info, &plan);
+    let log_l = img.map(local::log_lum);
+    let ev = plan.settings.light.exposure as f32;
+    masks::evaluate_one(mask, &plan.frame, plan.w, plan.h, &img, &log_l, ev, plan.mattes.as_deref())
+}
+
 /// The picture the AI Defringe model reads ([`lightcraft_denoise::defringe`], docs/ai-defringe.md): `s` rendered for
 /// `req` up to the Defringe stage (resampled, white balance, exposure, lateral chromatic aberration corrected), with
 /// the Defringe sliders left out; and the frame it was sampled through, whose [`geometry::Frame::source_map`] says which

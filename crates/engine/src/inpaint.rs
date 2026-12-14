@@ -138,12 +138,13 @@ pub struct ExportRecipe {
     pub ready: Vec<Option<Arc<AiPatch>>>,
     pub epoch: Arc<Mutex<u64>>,
     pub epoch_at: u64,
+    #[cfg(feature = "ai-inpaint")]
+    pub(crate) worker: Arc<worker::Worker>,
 }
 
 impl ExportRecipe {
     #[cfg(feature = "ai-inpaint")]
     fn make(&self) -> Result<Arc<AiPatches>, String> {
-        let (model, _) = worker::load_model(&self.dir, self.cpu)?;
         let mut patches = self.ready.clone();
         for (idx, entry) in self.spot_keys.iter().enumerate() {
             let Some((key, cache_path)) = entry else { continue };
@@ -151,10 +152,23 @@ impl ExportRecipe {
                 continue;
             }
             let prior = Arc::new(AiPatches { key: *key, patches: patches.clone() });
-            let patch = worker::compute_patch_from_source(model.as_ref(), &self.source, &self.info, &self.settings, idx, Some(&prior))?;
-            if let Some(path) = cache_path {
-                let _ = cache::write_patch(path, *key, &patch, &self.epoch, self.epoch_at);
-            }
+            let (dummy_tx, _) = std::sync::mpsc::channel();
+            let job = worker::Job {
+                spot_idx: idx,
+                key: *key,
+                dir: self.dir.clone(),
+                cpu: self.cpu,
+                source: self.source.clone(),
+                info: self.info.clone(),
+                settings: self.settings.clone(),
+                prior_ai: Some(prior),
+                cache_path: cache_path.clone(),
+                epoch: self.epoch.clone(),
+                epoch_at: self.epoch_at,
+                reply: dummy_tx,
+                _task: None,
+            };
+            let patch = self.worker.run_sync(job)?;
             if let Some(slot) = patches.get_mut(idx) {
                 *slot = Some(Arc::new(patch));
             }
@@ -187,7 +201,7 @@ pub struct Inpainter {
     epoch: Arc<Mutex<u64>>,
     pub generation: u64,
     #[cfg(feature = "ai-inpaint")]
-    worker: worker::Worker,
+    worker: Arc<worker::Worker>,
     #[cfg(feature = "ai-inpaint")]
     download: crate::download::Downloader,
     #[cfg(feature = "ai-inpaint")]
@@ -209,7 +223,7 @@ impl Default for Inpainter {
             epoch: Arc::new(Mutex::new(1)),
             generation: 0,
             #[cfg(feature = "ai-inpaint")]
-            worker: worker::Worker::default(),
+            worker: Arc::new(worker::Worker::default()),
             #[cfg(feature = "ai-inpaint")]
             download: crate::download::Downloader::default(),
             #[cfg(feature = "ai-inpaint")]
@@ -321,6 +335,37 @@ impl Inpainter {
         }
     }
 
+    /// Non-mutating lookup of the model tag matching [`Self::model_tag`], avoiding cold-start
+    /// cache-key mismatches before `model_tag()` has been called mutably.
+    pub(crate) fn peek_model_tag(&self) -> std::borrow::Cow<'_, str> {
+        let Some(dir) = &self.dir else {
+            return std::borrow::Cow::Borrowed("flux2-klein");
+        };
+        let file = dir.join(MODEL_FILES[0]);
+        let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        if len == 0 {
+            return std::borrow::Cow::Borrowed("flux2-klein");
+        }
+        if let Some((p, l, tag)) = &self.model_tag
+            && p == &file
+            && *l == len
+        {
+            return std::borrow::Cow::Borrowed(tag.as_str());
+        }
+        if len == TRANSFORMER_BYTES {
+            std::borrow::Cow::Borrowed(MODEL_SHA256)
+        } else {
+            #[cfg(feature = "ai-inpaint")]
+            {
+                std::borrow::Cow::Owned(lightcraft_ai_inpaint::sha256_file(&file).unwrap_or_else(|_| format!("len-{len}")))
+            }
+            #[cfg(not(feature = "ai-inpaint"))]
+            {
+                std::borrow::Cow::Owned(format!("len-{len}"))
+            }
+        }
+    }
+
     /// Stable model tag used in `.lcinp` cache keys (recomputed if the transformer file size changes).
     pub(crate) fn model_tag(&mut self) -> String {
         let Some(dir) = &self.dir else { return "flux2-klein".into() };
@@ -335,18 +380,7 @@ impl Inpainter {
         {
             return tag.clone();
         }
-        let tag = if len == TRANSFORMER_BYTES {
-            MODEL_SHA256.to_string()
-        } else {
-            #[cfg(feature = "ai-inpaint")]
-            {
-                lightcraft_ai_inpaint::sha256_file(&file).unwrap_or_else(|_| format!("len-{len}"))
-            }
-            #[cfg(not(feature = "ai-inpaint"))]
-            {
-                format!("len-{len}")
-            }
-        };
+        let tag = self.peek_model_tag().into_owned();
         self.model_tag = Some((file, len, tag.clone()));
         tag
     }
@@ -383,6 +417,47 @@ impl Inpainter {
     }
 }
 
+/// Validate and install a local FLUX.2-klein `.safetensors` file into `dir` in a single
+/// streaming pass (copy + SHA-256). Skips copying if `src` already resolves to the destination.
+/// Safe to run on a background thread; call [`Session::inpaint_finish_install`] afterward.
+pub fn install_model_file(src: &Path, dir: &Path) -> Result<String, String> {
+    #[cfg(not(feature = "ai-inpaint"))]
+    {
+        let _ = (src, dir);
+        Err("AI Remove is not available in this build".into())
+    }
+    #[cfg(feature = "ai-inpaint")]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let meta = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        if meta.len() == 0 || meta.len() > MAX_MODEL_BYTES {
+            return Err(format!("{} is not a valid FLUX.2-klein weights file (size {} B)", src.display(), meta.len()));
+        }
+        let target_name = lightcraft_ai_inpaint::classify_model_file(src).map_err(|e| format!("not a FLUX.2-klein model file: {e}"))?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let dst = dir.join(target_name);
+        if let (Ok(a), Ok(b)) = (std::fs::canonicalize(src), std::fs::canonicalize(&dst))
+            && a == b
+        {
+            return lightcraft_ai_inpaint::sha256_file(src).map_err(|e| e.to_string());
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let tmp = dir.join(format!("installing-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let sha = match lightcraft_ai_inpaint::copy_and_sha256(src, &tmp) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(sha)
+    }
+}
+
 impl Session {
     fn inpaint_cache_dir(&self) -> Option<PathBuf> {
         self.library.as_ref().map(|l| l.dir.join(cache::DIR))
@@ -402,18 +477,21 @@ impl Session {
         Some(patch)
     }
 
-    /// Salt mixed into view/thumbnail cache keys when ready AI Remove patches exist in memory for `p`.
+    /// Salt mixed into view/thumbnail cache keys when ready AI Remove patches exist (in memory or
+    /// on disk) for `p`. Matches the key computed by [`Self::inpaint_for_render`] across restarts
+    /// and RAM LRU evictions.
     pub(crate) fn inpaint_salt(&self, p: &Photo) -> u64 {
         if !p.develop.spots.iter().any(|sp| sp.mode == SpotMode::AiRemove) {
             return 0;
         }
-        let tag = self.inpainter.model_tag.as_ref().map_or("flux2-klein", |(_, _, t)| t.as_str());
+        let tag = self.inpainter.peek_model_tag();
         let mut h = Hasher128::new();
         let mut any = false;
         for (i, sp) in p.develop.spots.iter().enumerate() {
             if sp.mode == SpotMode::AiRemove {
-                let k = cache::spot_key(p, &p.develop, i, tag);
-                if self.inpainter.ready.iter().any(|(rk, _)| *rk == k) {
+                let k = cache::spot_key(p, &p.develop, i, &tag);
+                let available = self.inpainter.ready.iter().any(|(rk, _)| *rk == k) || self.inpaint_patch_path(k).is_some_and(|path| path.is_file());
+                if available {
                     h.u64(k);
                     any = true;
                 }
@@ -482,6 +560,8 @@ impl Session {
             ready: patches,
             epoch: self.inpainter.epoch.clone(),
             epoch_at,
+            #[cfg(feature = "ai-inpaint")]
+            worker: self.inpainter.worker.clone(),
         };
         Ok(Some(ForRender::Make(Box::new(recipe))))
     }
@@ -543,32 +623,18 @@ impl Session {
     /// Install a local FLUX.2-klein `.safetensors` file (transformer, VAE, or prompt embedding)
     /// after verifying its safetensors header without reading all 4 GB into memory.
     pub fn inpaint_install_file(&mut self, src: &Path) -> Result<String, String> {
-        #[cfg(not(feature = "ai-inpaint"))]
-        {
-            let _ = src;
-            Err("AI Remove is not available in this build".into())
-        }
+        let dir = self.inpainter.dir.clone().ok_or("no folder is configured for the AI Remove model")?;
+        let sha = install_model_file(src, &dir)?;
+        self.inpaint_finish_install();
+        Ok(sha)
+    }
+
+    /// Refresh session state after a model file has been installed (e.g., from a background UI task).
+    pub fn inpaint_finish_install(&mut self) {
+        self.inpainter.model_tag = None;
+        self.inpainter.failed.clear();
         #[cfg(feature = "ai-inpaint")]
-        {
-            let dir = self.inpainter.dir.clone().ok_or("no folder is configured for the AI Remove model")?;
-            let meta = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
-            if meta.len() == 0 || meta.len() > MAX_MODEL_BYTES {
-                return Err(format!("{} is not a valid FLUX.2-klein weights file (size {} B)", src.display(), meta.len()));
-            }
-            let target_name = lightcraft_ai_inpaint::classify_model_file(src).map_err(|e| format!("not a FLUX.2-klein model file: {e}"))?;
-            let sha = lightcraft_ai_inpaint::sha256_file(src).map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let dst = dir.join(target_name);
-            let tmp = dir.join(format!("installing-{}.tmp", std::process::id()));
-            std::fs::copy(src, &tmp).map_err(|e| e.to_string())?;
-            if let Err(e) = std::fs::rename(&tmp, &dst) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.to_string());
-            }
-            self.inpainter.model_tag = None;
-            self.inpainter.failed.clear();
-            Ok(sha)
-        }
+        self.inpainter.worker.unload();
     }
 
     /// Remove the installed FLUX.2-klein model files (existing `.lcinp` patches stay cached).
@@ -584,12 +650,15 @@ impl Session {
         }
         if removed {
             self.inpainter.model_tag = None;
+            #[cfg(feature = "ai-inpaint")]
+            self.inpainter.worker.unload();
         }
         Ok(removed)
     }
 
     /// Ensure an AI Remove spot's patch is built: in background mode queues it on the worker;
-    /// in synchronous mode (CLI/MCP/tests) computes it immediately and stores it in cache.
+    /// in synchronous mode (CLI/MCP/tests) computes it immediately via the shared worker and stores
+    /// it in cache.
     pub fn inpaint_schedule_or_run(&mut self, id: PhotoId, spot_idx: usize) -> Result<bool, crate::EngineError> {
         if !Inpainter::AVAILABLE {
             return Err(crate::EngineError::Other("AI Remove is not available in this build".into()));
@@ -602,6 +671,27 @@ impl Session {
             let p = self.catalog.photo(id).ok_or_else(|| crate::EngineError::Other("no such photo".into()))?.clone();
             let settings = p.develop.clone();
             let tag = self.inpainter.model_tag();
+
+            // Earlier AI Remove spots feed into later ones' `prior_ai`. Never start `spot_idx` with
+            // an incomplete `prior_ai`, or the resulting patch would permanently cache stale pixels.
+            for (i, sp) in settings.spots.iter().enumerate().take(spot_idx) {
+                if sp.mode != SpotMode::AiRemove {
+                    continue;
+                }
+                let prior_key = cache::spot_key(&p, &settings, i, &tag);
+                if self.inpaint_get(prior_key).is_none() {
+                    if self.inpainter.background {
+                        // In background mode, ensure the earliest missing spot is queued (if idle)
+                        // and let `inpaint_poll` advance to `spot_idx` once earlier spots complete.
+                        if self.inpainter.in_flight.is_empty() && !self.inpainter.failed.contains_key(&prior_key) {
+                            return self.inpaint_schedule_or_run(id, i).map(|_| false);
+                        }
+                        return Ok(false);
+                    }
+                    let _ = self.inpaint_schedule_or_run(id, i)?;
+                }
+            }
+
             let key = cache::spot_key(&p, &settings, spot_idx, &tag);
             if self.inpaint_get(key).is_some() {
                 return Ok(true);
@@ -614,14 +704,23 @@ impl Session {
             let epoch_at = *self.inpainter.epoch.lock().unwrap_or_else(PoisonError::into_inner);
             let cache_path = self.inpaint_patch_path(key);
             if !self.inpainter.background {
-                let (model, _) = worker::load_model(&dir, self.inpainter.run_on == RunOn::Cpu).map_err(crate::EngineError::Other)?;
-                let source = self.media.source_ref(&p, SourceLevel::Full);
-                let info = crate::media::source_info(&p);
-                let patch = worker::compute_patch_from_source(model.as_ref(), &source, &info, &settings, spot_idx, prior_ai.as_deref())
-                    .map_err(crate::EngineError::Other)?;
-                if let Some(path) = &cache_path {
-                    let _ = cache::write_patch(path, key, &patch, &self.inpainter.epoch, epoch_at);
-                }
+                let (dummy_tx, _) = std::sync::mpsc::channel();
+                let job = worker::Job {
+                    spot_idx,
+                    key,
+                    dir,
+                    cpu: self.inpainter.run_on == RunOn::Cpu,
+                    source: self.media.source_ref(&p, SourceLevel::Full),
+                    info: crate::media::source_info(&p),
+                    settings,
+                    prior_ai,
+                    cache_path,
+                    epoch: self.inpainter.epoch.clone(),
+                    epoch_at,
+                    reply: dummy_tx,
+                    _task: None,
+                };
+                let patch = self.inpainter.worker.run_sync(job).map_err(crate::EngineError::Other)?;
                 self.inpainter.keep(key, Arc::new(patch));
                 self.inpainter.generation = self.inpainter.generation.wrapping_add(1);
                 return Ok(true);
@@ -822,5 +921,108 @@ mod tests {
         let cleared = s.execute("inpaint.cache.clear", &json!({})).unwrap();
         assert_eq!(cleared["deleted"], 1);
         assert!(!file.is_file());
+    }
+
+    #[test]
+    fn refresh_source_rejects_ai_remove_and_update_keeps_source_cleared() {
+        let tmp = TempDir::new("inpaint-spot-guards");
+        let (mut s, id) = demo_session(tmp.path());
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.spots.push(Spot {
+            mode: SpotMode::AiRemove,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 0.05,
+            feather: 25.0,
+            opacity: 100.0,
+            source_offset: None,
+            mask: None,
+        });
+        s.set_develop(id, d, "Add AI Remove spot").unwrap();
+        s.active_spot = Some(0);
+
+        assert!(s.execute("spot.refreshSource", &json!({})).is_err());
+        assert_eq!(s.develop_of(id).unwrap().spots[0].source_offset, None);
+
+        s.execute("spot.update", &json!({"index": 0, "source": [0.1, 0.1], "opacity": 80.0})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().spots[0].source_offset, None);
+        assert_eq!(s.develop_of(id).unwrap().spots[0].opacity, 80.0);
+    }
+
+    #[test]
+    fn inpaint_salt_matches_disk_cache_before_memory_load() {
+        let tmp = TempDir::new("inpaint-salt-disk");
+        let mut s = Session::new();
+        s.inpainter.dir = Some(tmp.path().join("flux2-klein"));
+        s.inpainter.settings_file = Some(tmp.path().join("inpaint-settings.json"));
+        s.open_library(tmp.path().join("lib"), false).unwrap();
+        let id = s.catalog.alloc_photo_id();
+        s.catalog
+            .apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, "test.jpg", "JPEG", 64, 64, "2026-12-10T00:00:00")) })
+            .unwrap();
+        s.selection = Selection::single(id);
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.spots.push(Spot {
+            mode: SpotMode::AiRemove,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 0.05,
+            feather: 25.0,
+            opacity: 100.0,
+            source_offset: None,
+            mask: None,
+        });
+        s.set_develop(id, d, "Add AI Remove spot").unwrap();
+
+        let p = s.catalog.photo(id).unwrap().clone();
+        let tag = s.inpainter.peek_model_tag().into_owned();
+        let k = super::cache::spot_key(&p, &p.develop, 0, &tag);
+        let path = s.inpaint_patch_path(k).unwrap();
+        let patch = lightcraft_pipeline::spots::AiPatch { rect: [0.0, 0.0, 0.5, 0.5], width: 4, height: 4, data: vec![[0.2, 0.3, 0.4]; 16] };
+        let epoch = std::sync::Arc::new(std::sync::Mutex::new(1u64));
+        super::cache::write_patch(&path, k, &patch, &epoch, 1).unwrap();
+
+        // RAM LRU is empty and model_tag has never been computed mutably; salt must still match render key.
+        assert!(s.inpainter.ready.is_empty());
+        assert!(s.inpainter.model_tag.is_none());
+        let salt = s.inpaint_salt(&p);
+        assert_ne!(salt, 0);
+        let render_key = s.inpaint_for_render(&p, &p.develop, false).unwrap().unwrap().key();
+        assert_eq!(salt, render_key);
+    }
+
+    #[cfg(feature = "ai-inpaint")]
+    #[test]
+    fn background_schedule_defers_second_spot_while_earlier_spot_is_in_flight() {
+        let tmp = TempDir::new("inpaint-seq");
+        let (mut s, id) = demo_session(tmp.path());
+        let dir = s.inpainter.dir.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in super::MODEL_FILES {
+            std::fs::write(dir.join(f), b"stub").unwrap();
+        }
+        s.inpainter.background = true;
+
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        for x in [0.4, 0.45] {
+            d.spots.push(Spot {
+                mode: SpotMode::AiRemove,
+                points: vec![Point::new(x, 0.5)],
+                size: 0.05,
+                feather: 25.0,
+                opacity: 100.0,
+                source_offset: None,
+                mask: None,
+            });
+        }
+        s.set_develop(id, d, "Add two AI Remove spots").unwrap();
+        let p = s.catalog.photo(id).unwrap().clone();
+        let tag = s.inpainter.model_tag();
+        let k0 = super::cache::spot_key(&p, &p.develop, 0, &tag);
+        let k1 = super::cache::spot_key(&p, &p.develop, 1, &tag);
+
+        // Simulate spot 0 currently computing in the background worker.
+        s.inpainter.in_flight.insert(k0);
+        let ready = s.inpaint_schedule_or_run(id, 1).unwrap();
+        assert!(!ready);
+        assert!(!s.inpainter.in_flight.contains(&k1), "spot 1 must wait for spot 0 instead of running with stale prior_ai");
     }
 }

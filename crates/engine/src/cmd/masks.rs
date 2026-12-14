@@ -956,15 +956,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(crate::EngineError::Other("AI Remove is not available in this build".into()));
                     }
                     if !s.inpainter.installed() {
-                        let dir_hint = s.inpainter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-                        return Err(crate::EngineError::ModelMissing {
-                            model: crate::AiModel::Flux2Klein,
-                            msg: format!(
-                                "{}. Place flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors (~3.96 GiB, {}) in {dir_hint}.",
-                                crate::inpaint::NOT_INSTALLED,
-                                crate::inpaint::LICENSE_NAME
-                            ),
-                        });
+                        return Err(s.inpainter.missing_model_error());
                     }
                 }
                 let d = Spot::default();
@@ -976,7 +968,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     size,
                     feather: f64_or(p, "feather", d.feather).clamp(0.0, 100.0),
                     opacity: f64_or(p, "opacity", d.opacity).clamp(0.0, 100.0),
-                    source_offset: point(p, "source"),
+                    source_offset: if mode == SpotMode::AiRemove { None } else { point(p, "source") },
                     mask: None,
                 };
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
@@ -1022,17 +1014,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(crate::EngineError::Other("AI Remove is not available in this build".into()));
                     }
                     if !s.inpainter.installed() {
-                        let dir_hint = s.inpainter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-                        return Err(crate::EngineError::ModelMissing {
-                            model: crate::AiModel::Flux2Klein,
-                            msg: format!(
-                                "{}. Place flux-2-klein-4b-fp8.safetensors, vae.safetensors, and remove_and_fill.safetensors (~3.96 GiB, {}) in {dir_hint}.",
-                                crate::inpaint::NOT_INSTALLED,
-                                crate::inpaint::LICENSE_NAME
-                            ),
-                        });
+                        return Err(s.inpainter.missing_model_error());
                     }
                 }
+                let mut is_ai_remove = false;
                 spots_edit(s, c, "Edit Spot", |spots| {
                     let sp = &mut spots[i];
                     if let Some(d) = point(p, "move") {
@@ -1062,8 +1047,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     if let Some(m) = mode {
                         sp.mode = m;
                     }
+                    if sp.mode == SpotMode::AiRemove {
+                        sp.source_offset = None;
+                    }
+                    is_ai_remove = sp.mode == SpotMode::AiRemove;
                     Ok(())
                 })?;
+                if is_ai_remove
+                    && s.interaction.is_none()
+                    && s.inpainter.installed()
+                    && let Some(id) = s.active()
+                {
+                    let _ = s.inpaint_schedule_or_run(id, i)?;
+                }
                 Ok(json!({"index": i}))
             }
         ),
@@ -1080,6 +1076,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
                 let dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 let spot = dd.spots[i].clone();
+                if spot.mode == SpotMode::AiRemove {
+                    return Err(bad(c, "AI Remove spots do not use a source patch"));
+                }
                 let next = pick_source(s, id, &dd, &spot, spot.source_offset).ok_or_else(|| bad(c, "no other source fits in the photo"))?;
                 spots_edit(s, c, "Refresh Source", |spots| {
                     spots[i].source_offset = Some(next);
