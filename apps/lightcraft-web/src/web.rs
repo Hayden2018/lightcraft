@@ -325,6 +325,7 @@ fn services(
         pick_lightroom_catalog: None,
         // Face models need a folder to live in; the web has none.
         pick_model_file: None,
+        pick_inpaint_model: None,
         save_preset_file: None,
         pick_keyword_list: None,
         save_keyword_list: None,

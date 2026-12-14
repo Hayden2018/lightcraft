@@ -50,6 +50,8 @@ pub struct RenderJob {
     /// AI Defringe's correction of the source picture ([`crate::aidefringe`]), when it is on and the photo has one
     /// (or, for an export, will make one).
     pub ai_defringe: Option<crate::aidefringe::ForRender>,
+    /// Precomputed AI Remove patches (`SpotMode::AiRemove`), or a synchronous build recipe for export.
+    pub ai_inpaint: Option<crate::inpaint::ForRender>,
     /// A bounded diagnostic at a Tone Curve input, never a cached photo render.
     pub curve_input: Option<lightcraft_pipeline::curve_input::CurveInput>,
     /// Set for a grid thumbnail: when this says the job's original is online only ([`crate::cloud_files`]), only a
@@ -468,7 +470,15 @@ impl RenderJob {
                     st.keep_source(corrected.clone().filter(|c| !std::sync::Arc::ptr_eq(c, src)));
                 }
                 let src = corrected.as_ref().unwrap_or(src);
-                let info = source.info_or(self.info);
+                let ai_spots = match &self.ai_inpaint {
+                    Some(inpaint) => match inpaint.resolve() {
+                        Ok(patches) => Some(patches),
+                        Err(e) => return self.failed(e),
+                    },
+                    None => None,
+                };
+                let mut info = source.info_or(self.info);
+                info.ai_spots = ai_spots;
                 if let Some(input) = self.curve_input {
                     // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
                     let rendered = lightcraft_pipeline::curve_input::render(src, &info, &self.settings, &self.request, self.stages.as_deref(), input);

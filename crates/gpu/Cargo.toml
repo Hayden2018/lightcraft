@@ -26,12 +26,16 @@ pollster = { workspace = true }
 bytemuck = { workspace = true }
 # the SAM 3 backbone kernels (`sam` feature) implement `lightcraft_segment::BackboneAccel`
 lightcraft-segment = { workspace = true, optional = true }
+# FLUX.2-klein AI Remove kernels (`ai-inpaint` feature) implement `lightcraft_ai_inpaint::InpaintAccel`
+lightcraft-ai-inpaint = { workspace = true, optional = true }
 
 [features]
 default = []
 denoise = ["dep:lightcraft-denoise", "lightcraft-denoise/runtime"]
 # SAM 3's vision backbone on the GPU (`sam3`); the engine's `sam` feature turns it on
 sam = ["dep:lightcraft-segment"]
+# FLUX.2-klein AI Remove on the GPU (`inpaint`); the engine's `ai-inpaint` feature turns it on
+ai-inpaint = ["dep:lightcraft-ai-inpaint"]
 # `shared_device`, for other crates' tests: only ever turned on from [dev-dependencies] (it overrides
 # the switch that keeps the GPU off, so the app must not have it)
 test-support = []

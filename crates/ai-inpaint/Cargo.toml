@@ -1,0 +1,30 @@
+[package]
+name = "lightcraft-ai-inpaint"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "LightCraft AI object removal: FLUX.2-klein-4B FP8 inference in pure Rust (L3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+
+# the model runs natively only (the web build still composites pre-cached patches via pipeline)
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+candle-core = { workspace = true }
+candle-nn = { workspace = true }
+lightcraft-fetch = { workspace = true }
+rayon = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { workspace = true, features = ["metal"] }
+candle-nn = { workspace = true, features = ["metal"] }
+
+[dev-dependencies]
+lightcraft-testkit = { workspace = true }

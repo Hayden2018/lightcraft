@@ -618,10 +618,10 @@ fn op_variants_are_versioned() {
             Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v17: `EmbeddedLens.source = chosen` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`;
-    /// v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9:
+    /// v18: `SpotMode::AiRemove`, `Spot.mask` (v17: `EmbeddedLens.source = chosen`; v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`;
+    /// v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9:
     /// `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 17;
+    const NEWEST_FIELDS: u32 = 18;
     let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1233,5 +1233,47 @@ fn a_library_before_chosen_lens_profiles_is_upgraded() {
         drop(j);
         let (_, c, _) = Journal::open(Box::new(m)).unwrap();
         assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
+    }
+}
+
+/// A v16 or v17 library opens cleanly, upgrades to v18, and persists AI Remove spots with optional segmentation grids.
+#[test]
+fn v17_library_upgrades_and_persists_ai_remove_spots() {
+    for older in [16, 17] {
+        let (base, log, full) = legacy_parts();
+        let m = MemStore::new();
+        m.set(
+            SNAPSHOT,
+            format!("{{\"format\":\"lightcraft-catalog\",\"version\":{older},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes(),
+        );
+        m.set(LOG, log.into_bytes());
+        let (mut j, mut c, r) = Journal::open(Box::new(m.clone())).unwrap();
+        assert_eq!(c.to_snapshot(), full.to_snapshot(), "v{older}");
+        assert_eq!((r.replayed, r.upgraded_from), (1, Some(older)), "v{older}");
+        assert_eq!(snapshot_version(&m), u64::from(VERSION), "v{older}");
+
+        let id = c.photos().next().unwrap().id;
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        let seg = lightcraft_develop::SegMask::from_logits(4, &[1.0; 16]);
+        d.spots.push(lightcraft_develop::Spot {
+            mode: lightcraft_develop::SpotMode::AiRemove,
+            points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+            size: 0.05,
+            feather: 25.0,
+            opacity: 100.0,
+            source_offset: None,
+            mask: Some(seg.clone()),
+        });
+        let op = Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "AI Remove".into(), edited: None };
+        c.apply(op.clone()).unwrap();
+        j.append(&[op]).unwrap();
+        j.snapshot(&c).unwrap();
+        drop(j);
+
+        let (_, reloaded, r2) = Journal::open(Box::new(m)).unwrap();
+        assert_eq!(r2.upgraded_from, None, "v{older}");
+        let sp = &reloaded.photo(id).unwrap().develop.spots[0];
+        assert_eq!(sp.mode, lightcraft_develop::SpotMode::AiRemove, "v{older}");
+        assert_eq!(sp.mask.as_ref().and_then(lightcraft_develop::SegMask::logits), seg.logits(), "v{older}");
     }
 }

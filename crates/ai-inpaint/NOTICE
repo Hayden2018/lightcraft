@@ -1,0 +1,13 @@
+LightCraft AI Inpaint (`lightcraft-ai-inpaint`)
+Licensed under the Apache License, Version 2.0.
+
+This crate implements a clean-room pure-Rust port of the FLUX.2 [klein] 4B
+inpainting architecture (`Flux2Transformer2DModel`, `AutoencoderKLFlux2`, and
+`FlowMatchEulerDiscreteScheduler`), ported from the Apache-2.0 licensed
+Hugging Face Diffusers implementation (Copyright Black Forest Labs and
+The HuggingFace Team).
+
+Model weights are NOT bundled with LightCraft. Users supply or download
+the Apache-2.0 FLUX.2-klein-4B FP8 checkpoint (`flux-2-klein-4b-fp8.safetensors`),
+FLUX.2 VAE (`vae.safetensors`), and precomputed prompt embedding
+(`remove_and_fill.safetensors`) into the LightCraft models directory.

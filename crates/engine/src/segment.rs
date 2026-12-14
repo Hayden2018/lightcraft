@@ -16,8 +16,6 @@
 //! MCP, tests) they wait for the worker.
 
 #[cfg(feature = "sam")]
-mod download;
-#[cfg(feature = "sam")]
 mod worker;
 
 use std::path::PathBuf;
@@ -108,17 +106,7 @@ pub struct Polled {
 }
 
 /// The model download (`segment.model.*`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
-pub struct DownloadStatus {
-    pub running: bool,
-    pub done: u64,
-    pub total: u64,
-    pub file: String,
-    pub error: Option<String>,
-    /// The last download was cancelled (it resumes next time): decide on this, not on `error`'s text.
-    pub cancelled: bool,
-    pub finished: bool,
-}
+pub use crate::download::DownloadStatus;
 
 /// Where SAM 3 runs (Settings ▸ Performance ▸ AI masks; `segment.settings {runOn}`, kept in
 /// [`Segmenter::settings_file`]).
@@ -179,7 +167,7 @@ pub struct Segmenter {
     #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
-    download: download::Downloader,
+    download: crate::download::Downloader,
     #[cfg(feature = "sam")]
     results: (std::sync::mpsc::Sender<worker::Outcome>, std::sync::mpsc::Receiver<worker::Outcome>),
 }
@@ -199,7 +187,7 @@ impl Default for Segmenter {
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]
-            download: download::Downloader::default(),
+            download: crate::download::Downloader::default(),
             #[cfg(feature = "sam")]
             results: std::sync::mpsc::channel(),
         }
@@ -316,16 +304,7 @@ impl Segmenter {
     pub fn download_status(&self) -> DownloadStatus {
         #[cfg(feature = "sam")]
         {
-            let s = self.download.status();
-            DownloadStatus {
-                running: s.running,
-                done: s.done,
-                total: s.total,
-                file: s.file,
-                error: s.error,
-                cancelled: s.cancelled,
-                finished: s.finished,
-            }
+            self.download.status()
         }
         #[cfg(not(feature = "sam"))]
         DownloadStatus::default()
@@ -392,7 +371,16 @@ impl Segmenter {
             if mirrors.is_empty() {
                 return Err(lightcraft_segment::fetch::no_mirrors_message());
             }
-            self.download.start(lightcraft_segment::fetch::SAM3_FILES, mirrors, dir, lightcraft_segment::fetch::options(), activity, "SAM 3")
+            self.download.start(crate::download::StartSpec {
+                thread_name: "sam3-download",
+                log_label: "SAM 3",
+                files: lightcraft_segment::fetch::SAM3_FILES,
+                mirrors,
+                dir,
+                opts: lightcraft_segment::fetch::options(),
+                activity,
+                detail: "SAM 3",
+            })
         }
         #[cfg(not(feature = "sam"))]
         {

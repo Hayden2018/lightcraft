@@ -518,13 +518,11 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         ui.push_id(("remove-header", id), |ui| {
             // None, the first item, is what shows while no brush is chosen: the photo then takes no new
             // spots (`retouch.rs`), and existing ones can still be selected and moved
-            let modes = [
-                ("", "None", "none"),
-                ("remove", "Remove", "remove"),
-                ("fill", "Content-Aware", "fill"),
-                ("heal", "Heal", "heal"),
-                ("clone", "Clone", "clone"),
-            ];
+            let mut modes = vec![("", "None", "none"), ("remove", "Remove", "remove"), ("fill", "Content-Aware", "fill")];
+            if lightcraft_engine::inpaint::Inpainter::AVAILABLE {
+                modes.push(("airemove", "AI Remove", "airemove"));
+            }
+            modes.extend([("heal", "Heal", "heal"), ("clone", "Clone", "clone")]);
             let current = modes.iter().find(|(tool, _, _)| app.ui.tool == *tool).map_or("", |m| m.0);
             if let Some(tool) = crate::widgets::labeled_dropdown(ui, "removeMode", "Mode", "", &modes, current)
                 && interactive
@@ -558,6 +556,19 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.label(
                 egui::RichText::new(crate::i18n::tr("Paint over a distraction on the photo to remove it.")).color(Tokens::get(ui.ctx()).text_dim),
             );
+            let show_ai_note = app.ui.tool == "airemove" || d.spots.iter().any(|s| s.mode == lightcraft_develop::SpotMode::AiRemove);
+            if show_ai_note && lightcraft_engine::inpaint::Inpainter::AVAILABLE {
+                ui.add_space(4.0);
+                if app.session.inpainter.busy() {
+                    ui.label(egui::RichText::new(crate::i18n::tr("Computing AI Remove…")).color(Tokens::get(ui.ctx()).text_dim));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                } else if !app.session.inpainter.installed()
+                    && text_button(ui, "removeSetupAiModel", crate::i18n::tr("Set Up AI Remove Model…"), false).clicked()
+                    && interactive
+                {
+                    app.offer_inpaint_download();
+                }
+            }
         });
     });
     // Brush settings; with a spot selected they edit exactly that spot too.
@@ -572,6 +583,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             lightcraft_develop::SpotMode::Clone => "Clone",
             lightcraft_develop::SpotMode::Remove => "Remove",
             lightcraft_develop::SpotMode::Fill => "Content-Aware",
+            lightcraft_develop::SpotMode::AiRemove => "AI Remove",
         };
         crate::panels::edit::sub_title(ui, &crate::i18n::tr_format!("{mode} spot {} of {}", i + 1, d.spots.len(), mode = crate::i18n::tr(mode)));
     }
@@ -629,11 +641,14 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
     }
-    if sel.is_some() {
+    if let Some((_, sp)) = &sel {
         padded(ui, |ui| {
             ui.push_id(("remove-selected-actions", id, selected), |ui| {
                 ui.horizontal(|ui| {
-                    if text_button(ui, "spotRefresh", crate::i18n::tr("Refresh Source (/)"), false).clicked() && interactive {
+                    if sp.mode != lightcraft_develop::SpotMode::AiRemove
+                        && text_button(ui, "spotRefresh", crate::i18n::tr("Refresh Source (/)"), false).clicked()
+                        && interactive
+                    {
                         let _ = app.run("spot.refreshSource", json!({}));
                     }
                     if text_button(ui, "spotDelete", crate::i18n::tr("Delete (⌫)"), false).clicked() && interactive {

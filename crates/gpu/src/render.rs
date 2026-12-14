@@ -1186,13 +1186,37 @@ fn defringe(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
 /// of its spots runs on the CPU on the rectangle it reads, the only part of the image that crosses
 /// to the host and back; the rest of the render stays on the device.
 fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf {
+    use lightcraft_develop::SpotMode;
     use lightcraft_pipeline::spots;
     let (w, h) = (plan.w, plan.h);
     let method = spots::HealMethod::of(&plan.settings);
     // (as `lin_cpu`: a plan that keeps signed samples heals them signed)
     let black = black.filter(|_| plan.signed_nr);
+    let apply_ai = |cx: &mut Cx<'_>, img: &Buf, idx: usize, spot: &lightcraft_develop::Spot| {
+        let Some(patch) = plan.ai_spots.as_deref().and_then(|a| a.patches.get(idx)).and_then(|p| p.as_deref()) else {
+            return;
+        };
+        let Some(r) = spots::ai_spot_box(spot, &plan.frame, w, h, plan.px_per_long) else { return };
+        let mut crop = cx.read_rect(img, w, r);
+        let ctx = spots::AiCompositeCtx {
+            origin: (r[0], r[1]),
+            full_w: w,
+            full_h: h,
+            frame: &plan.frame,
+            ppl: plan.px_per_long,
+            wb: plan.wb_matrix,
+            signed: black.is_some(),
+        };
+        spots::apply_ai_spot(&mut crop, &ctx, spot, patch);
+        let up = cx.gpu.upload(rgb_words(&crop));
+        cx.write_rect(&up, img, w, r);
+    };
     if method == spots::HealMethod::Pinned {
-        for spot in &plan.settings.spots {
+        for (idx, spot) in plan.settings.spots.iter().enumerate() {
+            if spot.mode == SpotMode::AiRemove {
+                apply_ai(cx, &img, idx, spot);
+                continue;
+            }
             let Some(l) = spots::layout(spot, &plan.frame, w, h, plan.px_per_long) else { continue };
             let Some(&first) = l.pts.first() else { continue };
             let offset = match l.offset {
@@ -1214,7 +1238,11 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf 
         }
         return img;
     }
-    for spot in &plan.settings.spots {
+    for (idx, spot) in plan.settings.spots.iter().enumerate() {
+        if spot.mode == SpotMode::AiRemove {
+            apply_ai(cx, &img, idx, spot);
+            continue;
+        }
         let Some(l) = spots::layout(spot, &plan.frame, w, h, plan.px_per_long) else { continue };
         let Some(&first) = l.pts.first() else { continue };
         let offset = match l.offset {

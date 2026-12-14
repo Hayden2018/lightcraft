@@ -60,6 +60,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("export", Class::Layer(3)),
     ("merge", Class::Layer(3)),
     ("segment", Class::Layer(3)),
+    ("ai-inpaint", Class::Layer(3)),
     ("engine", Class::Layer(4)),
     ("ui-egui", Class::Layer(5)),
     ("mcp", Class::Layer(5)),
@@ -84,6 +85,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["develop", "scenes"],
     &["codecs", "raw"],
     &["segment", "gpu"],
+    &["ai-inpaint", "gpu"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {

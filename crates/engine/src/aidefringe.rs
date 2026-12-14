@@ -465,12 +465,11 @@ impl Correction {
     }
 }
 
-fn fnv(b: &[u8]) -> u64 {
+pub(crate) fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3))
 }
 
-#[cfg_attr(not(feature = "denoise"), allow(dead_code))]
-fn f16_bits(v: f32) -> u16 {
+pub(crate) fn f16_bits(v: f32) -> u16 {
     let b = v.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
     let e = ((b >> 23) & 0xff) as i32 - 127 + 15;
@@ -489,7 +488,7 @@ fn f16_bits(v: f32) -> u16 {
     sign | r.min(0x7bff) as u16
 }
 
-fn f16_value(b: u16) -> f32 {
+pub(crate) fn f16_value(b: u16) -> f32 {
     let (sign, e, m) = (b >> 15, i32::from((b >> 10) & 31), f32::from(b & 1023));
     let v = if e == 0 { m / 1024.0 * 2f32.powi(-14) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
     if sign == 1 { -v } else { v }

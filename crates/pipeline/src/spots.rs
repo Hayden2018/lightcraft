@@ -19,7 +19,10 @@ use lightcraft_raster::Rgb32f;
 
 use crate::geometry::Frame;
 
+pub mod ai;
 mod pinned;
+
+pub use ai::{AiCompositeCtx, AiPatch, AiPatches, CropTransfer, ai_spot_box, apply_ai_spot, rasterize_spot_mask, spot_norm_bounds};
 
 /// How Heal and Remove spots blend their source in, and how every spot reads it: chosen by the
 /// photo's process (`docs/process-versions.md`), so a photo keeps its look until it is updated.
@@ -262,6 +265,11 @@ pub fn window_for_reads_checked(
     let boxes: Vec<([f64; 4], [f64; 4])> = spots
         .iter()
         .filter_map(|spot| {
+            if spot.mode == SpotMode::AiRemove {
+                let b = ai_spot_box(spot, frame, full_w, full_h, ppl)?;
+                let t = [b[0], b[1], b[2], b[3]].map(|v| v as f64);
+                return Some((t, t));
+            }
             let l = layout(spot, frame, full_w, full_h, ppl)?;
             let t = [l.bx, l.by, l.bx + l.bw, l.by + l.bh].map(|v| v as f64);
             let s = match l.offset {
@@ -454,10 +462,17 @@ fn pinned_distances(l: &SpotLayout, method: HealMethod) -> Vec<f32> {
     d
 }
 
+/// Precomputed AI removal patches and the active white-balance matrix to composite them under.
+#[derive(Clone, Copy)]
+pub struct AiApply<'a> {
+    pub patches: &'a AiPatches,
+    pub wb: Option<[[f32; 3]; 3]>,
+}
+
 /// Apply all spots to `img` (output resolution). `ppl` = output pixels per long-edge unit; `method`
 /// is [`HealMethod::of`] the photo's settings.
 pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: HealMethod) {
-    apply_signed(img, spots, frame, ppl, method, None);
+    apply_with(img, spots, frame, ppl, method, None, None);
 }
 
 /// [`apply`] on an image that keeps signed sensor noise until colour noise reduction (process V19,
@@ -465,8 +480,24 @@ pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: 
 /// spots keep the sign of what they copy, so a spot in a deep shadow averages like the shadow around
 /// it instead of carrying noise clamped to black.
 pub fn apply_signed(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: HealMethod, black: Option<f32>) {
+    apply_with(img, spots, frame, ppl, method, None, black);
+}
+
+/// Apply all spots to `img`, compositing any precomputed AI removal patches (`ai`) under the active
+/// white-balance matrix so post-removal WB adjustments stay seamless, and keeping signed shadow
+/// noise when `black` is given ([`apply_signed`]).
+pub fn apply_with(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: HealMethod, ai: Option<AiApply<'_>>, black: Option<f32>) {
     let (w, h) = (img.width, img.height);
-    for spot in spots {
+    for (idx, spot) in spots.iter().enumerate() {
+        if spot.mode == SpotMode::AiRemove {
+            if let Some(ai) = ai
+                && let Some(patch) = ai.patches.patches.get(idx).and_then(|p| p.as_deref())
+            {
+                let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame, ppl, wb: ai.wb, signed: black.is_some() };
+                apply_ai_spot(img, &ctx, spot, patch);
+            }
+            continue;
+        }
         let Some(l) = layout(spot, frame, w, h, ppl) else {
             continue;
         };
@@ -610,6 +641,7 @@ mod tests {
                     feather: 0.0,
                     opacity: 0.0,
                     source_offset: Some(Point::new(8.0 / 64.0, 0.0)),
+                    mask: None,
                 };
                 apply(&mut img, &[spot], &frame, frame.px_per_long(64), method);
                 for (i, (actual, expected)) in img.data.iter().zip(&original.data).enumerate() {
@@ -636,6 +668,7 @@ mod tests {
                 feather: 0.0,
                 opacity: 100.0,
                 source_offset: Some(Point::new(0.125, 0.0)),
+                mask: None,
             };
             apply(&mut img, &[spot], &frame, frame.px_per_long(w), method);
             let (x, y) = (cx as usize, cy as usize);
@@ -705,6 +738,7 @@ mod tests {
             feather: 50.0,
             opacity: 100.0,
             source_offset: Some(Point::new(off.0, off.1)),
+            mask: None,
         };
         let spots = [
             spot(SpotMode::Heal, 0.5, 0.5, (0.17, 0.06)),

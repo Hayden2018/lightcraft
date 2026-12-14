@@ -866,6 +866,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         feather: base.feather,
                         opacity: 100.0,
                         source_offset: None,
+                        mask: None,
                     };
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                     dd.spots.push(spot);
@@ -923,6 +924,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         feather: base.feather,
                         opacity: 100.0,
                         source_offset: None,
+                        mask: None,
                     };
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                     dd.spots.push(spot);
@@ -936,7 +938,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Remove Spot",
             [],
             None,
-            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot; returns {index}",
+            "{mode?: remove|heal|clone|fill|airemove, points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot; returns {index}",
             has_active,
             |s, p| {
                 let mode: SpotMode =
@@ -949,6 +951,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 if pts.is_empty() {
                     return Err(bad("spot.add", "missing points"));
                 }
+                if mode == SpotMode::AiRemove {
+                    if !crate::inpaint::Inpainter::AVAILABLE {
+                        return Err(crate::EngineError::Other("AI Remove is not available in this build".into()));
+                    }
+                    if !s.inpainter.installed() {
+                        return Err(s.inpainter.missing_model_error());
+                    }
+                }
                 let d = Spot::default();
                 let size = f64_or(p, "size", d.size).clamp(SPOT_SIZE.0, SPOT_SIZE.1);
                 let id = s.active().ok_or_else(|| bad("spot.add", "no active photo"))?;
@@ -958,17 +968,21 @@ pub fn specs() -> Vec<CommandSpec> {
                     size,
                     feather: f64_or(p, "feather", d.feather).clamp(0.0, 100.0),
                     opacity: f64_or(p, "opacity", d.opacity).clamp(0.0, 100.0),
-                    source_offset: point(p, "source"),
+                    source_offset: if mode == SpotMode::AiRemove { None } else { point(p, "source") },
+                    mask: None,
                 };
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
-                if spot.source_offset.is_none() && spot.mode != SpotMode::Fill {
+                if spot.source_offset.is_none() && !matches!(spot.mode, SpotMode::Fill | SpotMode::AiRemove) {
                     // resolve the automatic source now: it gets a pin and stays put at every size
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                 }
                 dd.spots.push(spot);
                 let n = dd.spots.len();
-                s.set_develop(id, dd, "Remove")?;
+                s.set_develop(id, dd, if mode == SpotMode::AiRemove { "AI Remove" } else { "Remove" })?;
                 s.active_spot = Some(n - 1);
+                if mode == SpotMode::AiRemove {
+                    let _ = s.inpaint_schedule_or_run(id, n - 1)?;
+                }
                 Ok(json!({"index": n - 1}))
             }
         ),
@@ -995,10 +1009,23 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(m) => Some(serde_json::from_value(m.clone()).map_err(|e| bad(c, e.to_string()))?),
                     None => None,
                 };
+                if mode == Some(SpotMode::AiRemove) {
+                    if !crate::inpaint::Inpainter::AVAILABLE {
+                        return Err(crate::EngineError::Other("AI Remove is not available in this build".into()));
+                    }
+                    if !s.inpainter.installed() {
+                        return Err(s.inpainter.missing_model_error());
+                    }
+                }
+                let mut is_ai_remove = false;
                 spots_edit(s, c, "Edit Spot", |spots| {
                     let sp = &mut spots[i];
                     if let Some(d) = point(p, "move") {
                         sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
+                        if let Some(m) = &mut sp.mask {
+                            let [x0, y0, x1, y1] = m.rect.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                            m.rect = Some([x0 + d.x, y0 + d.y, x1 + d.x, y1 + d.y]);
+                        }
                         // the source moves along (its offset is relative to the target)
                     }
                     if let Some(o) = point(p, "source") {
@@ -1020,8 +1047,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     if let Some(m) = mode {
                         sp.mode = m;
                     }
+                    if sp.mode == SpotMode::AiRemove {
+                        sp.source_offset = None;
+                    }
+                    is_ai_remove = sp.mode == SpotMode::AiRemove;
                     Ok(())
                 })?;
+                if is_ai_remove
+                    && s.interaction.is_none()
+                    && s.inpainter.installed()
+                    && let Some(id) = s.active()
+                {
+                    let _ = s.inpaint_schedule_or_run(id, i)?;
+                }
                 Ok(json!({"index": i}))
             }
         ),
@@ -1038,6 +1076,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
                 let dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 let spot = dd.spots[i].clone();
+                if spot.mode == SpotMode::AiRemove {
+                    return Err(bad(c, "AI Remove spots do not use a source patch"));
+                }
                 let next = pick_source(s, id, &dd, &spot, spot.source_offset).ok_or_else(|| bad(c, "no other source fits in the photo"))?;
                 spots_edit(s, c, "Refresh Source", |spots| {
                     spots[i].source_offset = Some(next);
