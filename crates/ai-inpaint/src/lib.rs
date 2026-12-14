@@ -143,6 +143,9 @@ pub struct InpaintRequest<'a> {
     pub height: usize,
     /// Variation seed (defaults to `42` when `None`).
     pub seed: Option<u64>,
+    /// Optional real-stage progress callback `(done, total)` invoked after VAE encode, each
+    /// denoising step, and VAE decode.
+    pub on_progress: Option<&'a (dyn Fn(u64, u64) + Send + Sync)>,
 }
 
 /// Provider-agnostic inpainting output (sRGB `[0, 1]` CHW).
@@ -335,20 +338,24 @@ impl Flux2Klein {
 
     fn run_flow_match<E>(
         &self,
-        mask_lat: &[f32],
-        size: (usize, usize),
-        seed: u64,
+        pass: FlowPass<'_>,
         encode: impl FnOnce() -> std::result::Result<Vec<f32>, E>,
         mut step: impl FnMut(&[f32], usize, usize, f32) -> std::result::Result<Vec<f32>, E>,
         decode: impl FnOnce(&[f32], usize, usize) -> std::result::Result<Vec<f32>, E>,
     ) -> std::result::Result<Vec<f32>, E> {
-        let (width, height) = size;
+        let (width, height) = pass.size;
         let (lh, lw) = (height / 16, width / 16);
         let n_lat = lh * lw;
         let ch = self.cfg.in_channels;
+        let report = |done: u64| {
+            if let Some(cb) = pass.on_progress {
+                cb(done, 100);
+            }
+        };
         let image_latents = encode()?;
+        report(14);
         let sigmas = scheduler::flow_match_sigmas(n_lat, self.steps);
-        let noise = scheduler::seeded_randn(seed, n_lat * ch);
+        let noise = scheduler::seeded_randn(pass.seed, n_lat * ch);
         let mut latents = noise.clone();
         let mut combined = vec![0.0f32; 2 * n_lat * ch];
         combined[n_lat * ch..].copy_from_slice(&image_latents);
@@ -359,7 +366,7 @@ impl Flux2Klein {
             let dt = sigmas[i + 1] - sigmas[i];
             let s_next = sigmas[i + 1];
             for tok in 0..n_lat {
-                let m = mask_lat[tok];
+                let m = pass.mask_lat[tok];
                 let inv_m = 1.0 - m;
                 let base = tok * ch;
                 for c in 0..ch {
@@ -369,39 +376,44 @@ impl Flux2Klein {
                     latents[k] = inv_m * proper + m * stepped;
                 }
             }
+            // Denoising spans 14%..95% proportionally across `self.steps`.
+            let pct = 14 + (((i + 1) as u64) * 81) / (self.steps as u64);
+            report(pct);
         }
-        decode(&latents, lh, lw)
+        let out = decode(&latents, lh, lw)?;
+        report(100);
+        Ok(out)
     }
 
-    fn run_gpu_pass(
-        &self,
-        accel: &dyn InpaintAccel,
-        rgb_neg1_1: &[f32],
-        mask_lat: &[f32],
-        size: (usize, usize),
-        seed: u64,
-    ) -> std::result::Result<Vec<f32>, String> {
+    fn run_gpu_pass(&self, accel: &dyn InpaintAccel, rgb_neg1_1: &[f32], pass: FlowPass<'_>) -> std::result::Result<Vec<f32>, String> {
+        let (w, h) = pass.size;
         self.run_flow_match(
-            mask_lat,
-            size,
-            seed,
-            || accel.vae_encode(rgb_neg1_1, size.0, size.1),
+            pass,
+            || accel.vae_encode(rgb_neg1_1, w, h),
             |combined, lh, lw, sigma| accel.transformer_step(combined, lh, lw, sigma),
             |latents, lh, lw| accel.vae_decode(latents, lh, lw),
         )
     }
 
-    fn run_cpu_pass(&self, rgb_neg1_1: &[f32], mask_lat: &[f32], size: (usize, usize), seed: u64) -> Result<Vec<f32>> {
+    fn run_cpu_pass(&self, rgb_neg1_1: &[f32], pass: FlowPass<'_>) -> Result<Vec<f32>> {
         let cpu = self.cpu_backend()?;
+        let (w, h) = pass.size;
         self.run_flow_match(
-            mask_lat,
-            size,
-            seed,
-            || cpu.vae.encode(rgb_neg1_1, size.0, size.1),
+            pass,
+            || cpu.vae.encode(rgb_neg1_1, w, h),
             |combined, lh, lw, sigma| cpu.transformer.step(combined, lh, lw, sigma),
             |latents, lh, lw| cpu.vae.decode(latents, lh, lw),
         )
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct FlowPass<'a> {
+    mask_lat: &'a [f32],
+    size: (usize, usize),
+    seed: u64,
+    on_progress: Option<&'a (dyn Fn(u64, u64) + Send + Sync)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -457,6 +469,8 @@ impl InpaintProvider for Flux2Klein {
         let mask_lat = downsample_mask_bilinear(req.mask, w, h, w / 16, h / 16);
         let seed = req.seed.unwrap_or(42);
 
+        let pass = FlowPass { mask_lat: &mask_lat, size: (w, h), seed, on_progress: req.on_progress };
+
         // Try GPU accelerator first; automatically fall back to Candle CPU on any GPU error.
         let gpu_try = {
             let mut guard = self.accel.lock().unwrap_or_else(PoisonError::into_inner);
@@ -464,12 +478,15 @@ impl InpaintProvider for Flux2Klein {
                 if accel.closing() {
                     return Err(Error::Model("LightCraft is closing".into()));
                 }
-                match self.run_gpu_pass(accel.as_ref(), &rgb_neg1_1, &mask_lat, (w, h), seed) {
+                match self.run_gpu_pass(accel.as_ref(), &rgb_neg1_1, pass) {
                     Ok(out) => Some(out),
                     Err(why) => {
                         log::warn!("ai-inpaint: GPU failed ({why}); falling back to CPU");
                         *self.fallback.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
                         *guard = None;
+                        if let Some(cb) = req.on_progress {
+                            cb(8, 100);
+                        }
                         None
                     }
                 }
@@ -480,7 +497,7 @@ impl InpaintProvider for Flux2Klein {
 
         let rgb_chw = match gpu_try {
             Some(out) => out,
-            None => self.run_cpu_pass(&rgb_neg1_1, &mask_lat, (w, h), seed)?,
+            None => self.run_cpu_pass(&rgb_neg1_1, pass)?,
         };
         Ok(InpaintOutput { rgb_chw, width: w, height: h })
     }
@@ -527,8 +544,18 @@ mod tests {
                 mask[y * width + x] = 1.0;
             }
         }
-        let out = model.inpaint(&InpaintRequest { rgb_chw: &rgb, mask: &mask, width, height, seed: Some(123) }).unwrap();
+        let ticks = std::sync::Mutex::new(Vec::<(u64, u64)>::new());
+        let on_progress = |done: u64, total: u64| {
+            ticks.lock().unwrap().push((done, total));
+        };
+        let out =
+            model.inpaint(&InpaintRequest { rgb_chw: &rgb, mask: &mask, width, height, seed: Some(123), on_progress: Some(&on_progress) }).unwrap();
         assert_eq!(out.rgb_chw.len(), 3 * hw);
         assert!(out.rgb_chw.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+        let ticks = ticks.into_inner().unwrap();
+        // Expect encode + 2 denoising steps + decode = 4 monotonically increasing ticks ending at 100%.
+        assert_eq!(ticks.len(), 4);
+        assert!(ticks.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 == w[1].1));
+        assert_eq!(ticks.last().copied(), Some((100, 100)));
     }
 }

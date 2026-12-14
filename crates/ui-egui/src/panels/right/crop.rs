@@ -560,7 +560,12 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if show_ai_note && lightcraft_engine::inpaint::Inpainter::AVAILABLE {
                 ui.add_space(4.0);
                 if app.session.inpainter.busy() {
-                    ui.label(egui::RichText::new(crate::i18n::tr("Computing AI Remove…")).color(Tokens::get(ui.ctx()).text_dim));
+                    let msg = if app.session.inpainter.loaded() {
+                        crate::i18n::tr("Computing AI Remove…")
+                    } else {
+                        crate::i18n::tr("Loading AI Remove model…")
+                    };
+                    ui.label(egui::RichText::new(msg).color(Tokens::get(ui.ctx()).text_dim));
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 } else if !app.session.inpainter.installed()
                     && text_button(ui, "removeSetupAiModel", crate::i18n::tr("Set Up AI Remove Model…"), false).clicked()

@@ -166,7 +166,8 @@ impl ExportRecipe {
                 epoch: self.epoch.clone(),
                 epoch_at: self.epoch_at,
                 reply: dummy_tx,
-                _task: None,
+                photo_name: String::new(),
+                task: None,
             };
             let patch = self.worker.run_sync(job)?;
             if let Some(slot) = patches.get_mut(idx) {
@@ -718,7 +719,8 @@ impl Session {
                     epoch: self.inpainter.epoch.clone(),
                     epoch_at,
                     reply: dummy_tx,
-                    _task: None,
+                    photo_name: p.file_name.clone(),
+                    task: None,
                 };
                 let patch = self.inpainter.worker.run_sync(job).map_err(crate::EngineError::Other)?;
                 self.inpainter.keep(key, Arc::new(patch));
@@ -729,6 +731,12 @@ impl Session {
                 return Ok(false);
             }
             let task = self.activity.start("inpaint", "AI Remove", Cancel::No);
+            task.set_unit(crate::activity::Unit::Percent);
+            if self.inpainter.loaded() {
+                task.detail(&p.file_name);
+            } else {
+                task.detail("Loading model");
+            }
             let job = worker::Job {
                 spot_idx,
                 key,
@@ -742,7 +750,8 @@ impl Session {
                 epoch: self.inpainter.epoch.clone(),
                 epoch_at,
                 reply: self.inpainter.results.0.clone(),
-                _task: Some(task),
+                photo_name: p.file_name.clone(),
+                task: Some(task),
             };
             self.inpainter.worker.enqueue(job).map_err(crate::EngineError::Other)?;
             self.inpainter.in_flight.insert(key);
