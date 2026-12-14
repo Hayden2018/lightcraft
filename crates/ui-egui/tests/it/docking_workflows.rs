@@ -200,3 +200,67 @@ fn docking_renders_real_photo_panels_default_floating_and_redocked() {
         }
     }
 }
+
+#[test]
+fn presets_flyout_scrolls_with_wheel_and_scrollbar_drag() {
+    let mut h = harness(None, 1400.0, 1.0);
+    h.state_mut().ui.view = lightcraft_ui_egui::state::ViewMode::Detail;
+    h.state_mut().run("panel.presets", json!({})).unwrap();
+    h.run_steps(6);
+
+    let collapse = craft::behavior::dock::Action::set_iconic(Panel::Presets, true);
+    h.state_mut().run("ui.dock", json!({"action": collapse})).unwrap();
+    h.run_steps(6);
+
+    // Open the Presets flyout from the collapsed column's button (left of the tool rail button).
+    let icon = h
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Presets")
+        .map(|node| node.rect())
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+        .expect("collapsed Presets column button");
+    let icon_pos = icon.center();
+    h.event(Event::PointerMoved(icon_pos));
+    h.run_steps(2);
+    h.event(Event::PointerButton { pos: icon_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: icon_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(6);
+
+    let preset_rows = |h: &Harness<'_, LightcraftApp>| -> Vec<(String, egui::Rect)> {
+        h.state().widgets.iter().filter(|(id, _)| id.starts_with("preset:")).cloned().collect()
+    };
+    let initial = preset_rows(&h);
+    let (first_id, first_rect) = initial.first().cloned().expect("visible preset row in flyout");
+
+    // 1. Mouse wheel scrolls the flyout rather than being reset to 0 by a measuring pass.
+    let wheel_pos = first_rect.center();
+    h.event(Event::PointerMoved(wheel_pos));
+    h.run_steps(2);
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -3.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(10);
+    let after_wheel = preset_rows(&h);
+    assert!(!after_wheel.is_empty(), "preset rows stay visible after wheel scrolling");
+    let moved_by_wheel = after_wheel.iter().find(|(id, _)| *id == first_id).is_none_or(|(_, rect)| rect.top() < first_rect.top() - 20.0);
+    assert!(moved_by_wheel, "mouse wheel must scroll the Presets flyout: before={first_rect:?}, after={:?}", after_wheel.first());
+
+    // 2. Dragging the scrollbar thumb scrolls further and never poisons offset to NaN.
+    let bar = h
+        .query_all_by_role(egui::accesskit::Role::ScrollBar)
+        .map(|node| node.rect())
+        .find(|rect| rect.height() > rect.width() && (rect.right() - first_rect.right()).abs() < 25.0 && rect.bottom() > first_rect.top())
+        .expect("Presets flyout vertical scrollbar");
+    let before_drag_first = after_wheel.first().cloned().expect("row before scrollbar drag");
+    drag(&mut h, egui::pos2(bar.center().x, bar.top() + 20.0), egui::pos2(bar.center().x, bar.bottom() - 20.0));
+    let after_drag = preset_rows(&h);
+    assert!(!after_drag.is_empty(), "dragging the scrollbar must not make preset rows disappear");
+    assert!(after_drag.iter().all(|(_, rect)| rect.is_finite()), "all preset row rects must stay finite");
+    let moved_by_drag =
+        after_drag.iter().find(|(id, _)| *id == before_drag_first.0).is_none_or(|(_, rect)| rect.top() < before_drag_first.1.top() - 20.0);
+    assert!(moved_by_drag, "dragging the scrollbar must scroll the Presets flyout further");
+}
