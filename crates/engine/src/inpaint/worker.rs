@@ -63,7 +63,8 @@ pub struct Job {
     pub epoch: Arc<Mutex<u64>>,
     pub epoch_at: u64,
     pub reply: mpsc::Sender<Outcome>,
-    pub _task: Option<TaskGuard>,
+    pub photo_name: String,
+    pub task: Option<TaskGuard>,
 }
 
 pub struct Outcome {
@@ -244,6 +245,10 @@ fn run_loop(rx: mpsc::Receiver<Msg>, shared: Arc<Shared>) {
 fn run_one(job: &Job, loaded: &mut Option<Loaded>, shared: &Shared) -> Result<AiPatch, String> {
     let need_load = loaded.as_ref().is_none_or(|l| l.dir != job.dir || l.cpu != job.cpu);
     if need_load {
+        if let Some(t) = &job.task {
+            t.progress(0, 0);
+            t.detail("Loading model");
+        }
         *loaded = None;
         shared.loaded.store(false, Ordering::SeqCst);
         let (model, fallback) = load_model(&job.dir, job.cpu)?;
@@ -253,8 +258,18 @@ fn run_one(job: &Job, loaded: &mut Option<Loaded>, shared: &Shared) -> Result<Ai
     let state = loaded.as_ref().ok_or("model not loaded")?;
     let model = state.model.clone();
     let load_fallback = state.fallback.clone();
+    if let Some(t) = &job.task {
+        t.detail(&job.photo_name);
+        t.progress(5, 100);
+    }
+    let on_progress = |done: u64, total: u64| {
+        if let Some(t) = &job.task {
+            t.progress(done, total);
+        }
+    };
+    let progress_cb: Option<&(dyn Fn(u64, u64) + Send + Sync)> = job.task.as_ref().map(|_| &on_progress as _);
     let t0 = Instant::now();
-    let patch = compute_patch_from_source(model.as_ref(), &job.source, &job.info, &job.settings, job.spot_idx, job.prior_ai.as_deref())?;
+    let patch = compute_patch_from_source(model.as_ref(), &job.source, &job.info, &job.settings, job.spot_idx, job.prior_ai.as_deref(), progress_cb)?;
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if let Some(path) = &job.cache_path {
         let _ = cache::write_patch(path, job.key, &patch, &job.epoch, job.epoch_at);
@@ -275,6 +290,7 @@ pub fn compute_patch_from_source(
     settings: &DevelopSettings,
     spot_idx: usize,
     prior_ai: Option<&AiPatches>,
+    on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<AiPatch, String> {
     let spot = settings.spots.get(spot_idx).ok_or("spot index out of bounds")?;
     if spot.mode != SpotMode::AiRemove {
@@ -302,7 +318,7 @@ pub fn compute_patch_from_source(
             }
         }
     }
-    compute_spot_patch(provider, &tap, &frame, ppl, spot)
+    compute_spot_patch(provider, &tap, &frame, ppl, spot, on_progress)
 }
 
 /// Run adaptive-context HDR crop inpainting on scene-linear Rec.2020 `tap` for one AI Remove `spot`.
@@ -312,6 +328,7 @@ pub fn compute_spot_patch(
     frame: &lightcraft_pipeline::geometry::Frame,
     ppl: f64,
     spot: &Spot,
+    on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<AiPatch, String> {
     let (fw, fh) = (tap.width, tap.height);
     if fw == 0 || fh == 0 {
@@ -376,8 +393,11 @@ pub fn compute_spot_patch(
         let in_mask = dilate_mask_ellipse(&base_mask, iw, ih, model_dilate_r);
         let xfer = CropTransfer::measure(&in_img, &in_mask);
         let rgb_chw = xfer.encode_chw(&in_img);
+        if let Some(cb) = on_progress {
+            cb(8, 100);
+        }
         let out = provider
-            .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &in_mask, width: iw, height: ih, seed: Some(seed) })
+            .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &in_mask, width: iw, height: ih, seed: Some(seed), on_progress })
             .map_err(|e| e.to_string())?;
         let decoded = xfer.decode_chw(&out.rgb_chw, iw, ih);
         extract_crop(&decoded, 0, 0, cw, ch)
@@ -389,8 +409,11 @@ pub fn compute_spot_patch(
         let small_mask = dilate_mask_ellipse(&resample_mask_max(&orig_mask, cw, ch, iw, ih), iw, ih, model_dilate_r);
         let xfer = CropTransfer::measure(&small_img, &small_mask);
         let rgb_chw = xfer.encode_chw(&small_img);
+        if let Some(cb) = on_progress {
+            cb(8, 100);
+        }
         let out = provider
-            .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &small_mask, width: iw, height: ih, seed: Some(seed) })
+            .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &small_mask, width: iw, height: ih, seed: Some(seed), on_progress })
             .map_err(|e| e.to_string())?;
         let decoded_small = xfer.decode_chw(&out.rgb_chw, iw, ih);
         if cw <= MAX_PATCH_SIDE && ch <= MAX_PATCH_SIDE {
@@ -632,7 +655,7 @@ mod tests {
             };
             let frame = Frame::new(fw, fh, &ds, false);
             let ppl = frame.px_per_long(fw);
-            let patch = compute_spot_patch(&provider, &img, &frame, ppl, &spot).unwrap();
+            let patch = compute_spot_patch(&provider, &img, &frame, ppl, &spot, None).unwrap();
             assert!(patch.width <= 2048 && patch.height <= 2048, "patch exceeded MAX_PATCH_SIDE: {}x{}", patch.width, patch.height);
         }
     }

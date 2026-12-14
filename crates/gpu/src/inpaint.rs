@@ -1889,7 +1889,7 @@ mod tests {
                 mask[y * width + x] = 1.0;
             }
         }
-        let req = InpaintRequest { rgb_chw: &rgb_0_1, mask: &mask, width, height, seed: Some(99) };
+        let req = InpaintRequest { rgb_chw: &rgb_0_1, mask: &mask, width, height, seed: Some(99), on_progress: None };
         let cpu_model = Flux2Klein::from_weights(weights.clone(), Device::Cpu).with_steps(2);
         let gpu_model = Flux2Klein::load_accelerated(weights.config, Box::new(accel), None, None).with_steps(2);
         let out_cpu = cpu_model.inpaint(&req).unwrap();
