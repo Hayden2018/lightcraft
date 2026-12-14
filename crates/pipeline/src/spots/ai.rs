@@ -436,16 +436,20 @@ pub struct AiCompositeCtx<'a> {
     pub frame: &'a Frame,
     pub ppl: f64,
     pub wb: Option<[[f32; 3]; 3]>,
+    /// Keep signed shadow samples until colour noise reduction clamps them (process V19).
+    pub signed: bool,
 }
 
 #[inline]
-fn blend_patch_pixel(img: &mut Rgb32f, px: usize, py: usize, np: Point, a: f32, patch: &AiPatch, wb: Option<&[[f32; 3]; 3]>) {
+fn blend_patch_pixel(img: &mut Rgb32f, (px, py): (usize, usize), np: Point, a: f32, patch: &AiPatch, ctx: &AiCompositeCtx<'_>) {
     let mut v = patch.sample_norm(np.x, np.y);
-    if let Some(m) = wb {
+    if let Some(m) = ctx.wb.as_ref() {
         v = mul3(m, v);
     }
     let t = img.get(px, py);
-    img.set(px, py, [t[0] + (v[0] - t[0]) * a, t[1] + (v[1] - t[1]) * a, t[2] + (v[2] - t[2]) * a].map(|c| c.max(0.0)));
+    let o = [t[0] + (v[0] - t[0]) * a, t[1] + (v[1] - t[1]) * a, t[2] + (v[2] - t[2]) * a];
+    // (signed: the render clamps after colour noise reduction)
+    img.set(px, py, if ctx.signed { o } else { o.map(|c| c.max(0.0)) });
 }
 
 /// Composite a cached pre-WB linear Rec.2020 `patch` for one `SpotMode::AiRemove` spot onto `img`
@@ -480,7 +484,7 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
                 if a <= 1e-4 {
                     continue;
                 }
-                blend_patch_pixel(img, x - ox, y - oy, np, a, patch, ctx.wb.as_ref());
+                blend_patch_pixel(img, (x - ox, y - oy), np, a, patch, ctx);
             }
         }
         return;
@@ -513,7 +517,7 @@ pub fn apply_ai_spot(img: &mut Rgb32f, ctx: &AiCompositeCtx<'_>, spot: &Spot, pa
                 continue;
             }
             let np = to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-            blend_patch_pixel(img, x - ox, y - oy, np, a, patch, ctx.wb.as_ref());
+            blend_patch_pixel(img, (x - ox, y - oy), np, a, patch, ctx);
         }
     }
 }
@@ -574,7 +578,7 @@ mod tests {
             mask: Some(seg),
         };
         let wb = [[1.2, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.8]];
-        let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl: frame.px_per_long(w), wb: Some(wb) };
+        let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl: frame.px_per_long(w), wb: Some(wb), signed: false };
         apply_ai_spot(&mut img, &ctx, &spot, &patch);
         let p = img.get(32, 32);
         assert!((p[0] - 0.6).abs() < 0.02 && (p[1] - 0.4).abs() < 0.02 && (p[2] - 0.24).abs() < 0.02, "{p:?}");
@@ -600,7 +604,7 @@ mod tests {
                 source_offset: None,
                 mask: None,
             };
-            let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None };
+            let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None, signed: false };
             apply_ai_spot(&mut img, &ctx, &spot, &patch);
 
             // Everywhere inside the solid brush outline (`r * (1 + 0.3*f)`) must be 100% replaced
@@ -644,7 +648,7 @@ mod tests {
             source_offset: None,
             mask: None,
         };
-        let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None };
+        let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None, signed: false };
         apply_ai_spot(&mut img, &ctx, &spot, &patch);
         let edge_mid = img.get(64, 64 + 13);
         for c in 0..3 {
@@ -701,7 +705,7 @@ mod tests {
         let frame = Frame::new(w, h, &DevelopSettings::default(), true);
         let ppl = frame.px_per_long(w);
         let patch = AiPatch { rect: [0.0, 0.0, 1.0, 1.0], width: 16, height: 16, data: vec![sky; 16 * 16] };
-        let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None };
+        let ctx = AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None, signed: false };
         apply_ai_spot(&mut img, &ctx, &spot, &patch);
         // Every sign pixel (including the outer ring missed by the un-dilated grid) must be replaced.
         for y in 98..158 {
@@ -746,5 +750,54 @@ mod tests {
         assert_eq!((alpha.width, alpha.height), (128, 64), "canonical evaluation must keep photo aspect ratio");
         assert!(alpha.get(16, 32) > 0.8, "bright left band must stay selected on the canonical left even when flipped");
         assert!(alpha.get(112, 32) < 0.2, "dark right side must stay unselected when flipped");
+    }
+
+    #[test]
+    fn inpaint_tap_converts_negative_to_positive_before_inpainting() {
+        // Dense scan value (dark negative -> bright positive) vs light scan value (clear film base -> dark positive).
+        let dark_scan = [0.05f32, 0.04, 0.03];
+        let clear_scan = [0.65f32, 0.45, 0.30];
+        let src = Rgb32f::from_fn(64, 64, |x, _| if x < 32 { dark_scan } else { clear_scan });
+        let mut ds = DevelopSettings::default();
+        ds.negative.enabled = true;
+        let (tap, _, _) = crate::inpaint_tap(&src, &crate::SourceInfo::default(), &ds, &crate::RenderRequest::fit(64, 64));
+        // As a positive, the denser half of the negative must render brighter than the clearer half.
+        assert!(tap.get(16, 32)[0] > tap.get(48, 32)[0], "inpaint_tap must invert a negative scan to a positive");
+    }
+
+    #[test]
+    fn apply_ai_spot_preserves_signed_negative_feather_samples_when_signed() {
+        let (w, h) = (64, 64);
+        let noisy_shadow = [-0.02f32, -0.015, -0.01];
+        let mut img_signed = Rgb32f::filled(w, h, noisy_shadow);
+        let mut img_clamped = img_signed.clone();
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(w);
+        let patch = AiPatch { rect: [0.0, 0.0, 1.0, 1.0], width: 16, height: 16, data: vec![[0.002; 3]; 16 * 16] };
+        let spot = Spot {
+            mode: SpotMode::AiRemove,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 0.15,
+            feather: 80.0,
+            opacity: 100.0,
+            source_offset: None,
+            mask: None,
+        };
+        let (solid, outer) = super::ai_brush_radii(&spot, ppl);
+        let mid_x = 32 + ((solid + outer) * 0.5).round() as usize;
+        apply_ai_spot(
+            &mut img_signed,
+            &AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None, signed: true },
+            &spot,
+            &patch,
+        );
+        apply_ai_spot(
+            &mut img_clamped,
+            &AiCompositeCtx { origin: (0, 0), full_w: w, full_h: h, frame: &frame, ppl, wb: None, signed: false },
+            &spot,
+            &patch,
+        );
+        assert!(img_signed.get(mid_x, 32)[0] < 0.0, "signed V19 compositing must preserve negative shadow noise in the feather band");
+        assert!(img_clamped.get(mid_x, 32)[0] >= 0.0, "clamped compositing must keep non-negative samples");
     }
 }

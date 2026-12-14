@@ -294,7 +294,7 @@ pub fn compute_patch_from_source(
         for (i, sp) in prior_spots.iter().enumerate() {
             if sp.mode == SpotMode::AiRemove {
                 if let Some(p) = prior_ai.and_then(|a| a.patches.get(i)).and_then(|p| p.as_deref()) {
-                    let ctx = AiCompositeCtx { origin: (0, 0), full_w: tap.width, full_h: tap.height, frame: &frame, ppl, wb: None };
+                    let ctx = AiCompositeCtx { origin: (0, 0), full_w: tap.width, full_h: tap.height, frame: &frame, ppl, wb: None, signed: false };
                     apply_ai_spot(&mut tap, &ctx, sp, p);
                 }
             } else {

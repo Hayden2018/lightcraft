@@ -37,6 +37,10 @@ pub fn spot_key(p: &Photo, settings: &DevelopSettings, spot_idx: usize, model_ta
     h.str(&serde_json::to_string(&settings.optics.distortion.to_bits()).unwrap_or_default());
     h.u64(u64::from(settings.optics.lens_profile));
     h.u64(u64::from(settings.optics.remove_ca));
+    // Convert Negative runs before `inpaint_tap` and changes the positive image AI Remove sees.
+    if lightcraft_pipeline::negative::enabled(settings) {
+        h.str("negative").str(&serde_json::to_string(&settings.negative).unwrap_or_default());
+    }
     // Preceding spots affect the pixels under `spot_idx`; hash them completely, and hash `spot_idx`
     // with its feather (which sets the outer masked band) but without opacity so opacity stays instant.
     for (i, sp) in settings.spots.iter().enumerate().take(spot_idx + 1) {
@@ -202,5 +206,36 @@ mod tests {
         std::fs::write(&path, &raw).unwrap();
         assert!(read_patch(&path, 42).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn spot_key_tracks_convert_negative_changes_and_stays_stable_when_disabled() {
+        let p = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::Demo { scene: 0 },
+            "scan.tif",
+            "TIFF",
+            64,
+            64,
+            "2026-12-10T00:00:00",
+        );
+        let mut ds = lightcraft_develop::DevelopSettings::default();
+        ds.spots.push(lightcraft_develop::Spot {
+            mode: lightcraft_develop::SpotMode::AiRemove,
+            points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+            ..Default::default()
+        });
+        let base_key = super::spot_key(&p, &ds, 0, "tag");
+        let mut disabled = ds.clone();
+        disabled.negative.exposure = 1.5;
+        assert_eq!(super::spot_key(&p, &disabled, 0, "tag"), base_key, "disabled Convert Negative must not perturb ordinary cache keys");
+
+        let mut neg = ds.clone();
+        neg.negative.enabled = true;
+        let neg_key = super::spot_key(&p, &neg, 0, "tag");
+        assert_ne!(neg_key, base_key, "enabling Convert Negative must invalidate pre-conversion patches");
+
+        neg.negative.exposure = 1.0;
+        assert_ne!(super::spot_key(&p, &neg, 0, "tag"), neg_key, "changing Convert Negative parameters must invalidate cached patches");
     }
 }
