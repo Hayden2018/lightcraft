@@ -150,3 +150,87 @@ To keep future upstream syncs low-friction, local code is structured to avoid mu
 1. **New upstream `Spot { ... }` literals without `..Default::default()`:** Because `Spot` carries `mask: Option<SegMask>`, any newly added upstream `Spot { ... }` struct literal that omits `..Default::default()` will need `mask: None`.
 2. **Core spot & render wiring:** `crates/pipeline/src/spots.rs`, `crates/gpu/src/render.rs`, `crates/engine/src/media/session.rs`, and `crates/engine/src/cmd/masks.rs` are the main shared files where upstream evolves spot/render caching.
 3. **Upstream AI inpainting:** Watch `storytold/lightcraft` for any future native AI inpainting / `SpotMode` additions.
+
+---
+
+## 4. Upstream Sync SOP (For AI Agents)
+
+Follow this procedure when syncing `upstream/main` into `local-main`.
+
+### Guardrails
+- **Never push** to `origin`/`upstream`, force-push, or delete branches unless the user explicitly asks.
+- **Stop and ask the user** if upstream introduces a **fundamental feature conflict** (e.g., native AI inpainting, conflicting `SpotMode`, or incompatible pipeline rewrite).
+- Always report honestly which checks/tests ran and passed vs. which did not run.
+
+### Step 1 — Pre-Flight & Dry-Run (Read-Only)
+1. Confirm current branch is `local-main` and working tree is clean (`git status -s`).
+2. Read `LOCAL_CHANGES.md` to load active local features and merge-friendly invariants.
+3. Fetch upstream and **pin an explicit commit SHA** (prevents background IDE auto-fetch from moving `upstream/main` mid-sync):
+   ```powershell
+   git fetch upstream main
+   $TARGET = git rev-parse FETCH_HEAD
+   ```
+4. Check for overlapping upstream features or upstream fixes that supersede local fixes:
+   ```powershell
+   git log --oneline HEAD..$TARGET --grep="inpaint|AI Remove|SpotMode|flux|lama" -i
+   ```
+   Also inspect upstream logs on files touched by any local bugfixes; if upstream already fixed a bug, drop the local fix cleanly.
+5. Run a read-only dry-run merge to preview exact conflicts:
+   ```powershell
+   git merge-tree --write-tree --name-only HEAD $TARGET
+   ```
+   If a fundamental feature conflict appears, stop and report before editing the working tree.
+
+### Step 2 — Merge & Resolve Conflicts
+1. Start the merge without committing:
+   ```powershell
+   git merge --no-commit --no-ff $TARGET
+   ```
+2. Reset `Cargo.lock` to upstream first so Cargo regenerates only the minimal local delta:
+   ```powershell
+   git checkout $TARGET -- Cargo.lock
+   ```
+3. Restore any superseded local fixes or protected upstream files verbatim to `$TARGET` (`git checkout $TARGET -- <paths>`).
+4. **Preserve merge-friendly invariants while resolving conflicts:**
+   - **Keep `crates/catalog/` 100% upstream** — never bump `catalog::journal::VERSION` locally.
+   - **Keep `SourceInfo` 100% upstream** — pass AI Remove patches via RAII `lightcraft_pipeline::spots::AiSpotsGuard`, never by adding fields to `SourceInfo` (keeps `files/load.rs`, `smart.rs`, `apps/lightcraft-web/src/wire.rs` untouched).
+   - **Keep `segment.rs`, `segment/download.rs`, and `aidefringe.rs` 100% upstream** — keep `inpaint/download.rs` and `inpaint/cache.rs` self-contained.
+   - **Keep `crates/ui-egui/src/lib.rs` 100% upstream** and keep UI logic quarantined in `dialogs/inpaint_model.rs` and `dialogs/settings/ai_remove.rs` (1–7 line hooks only in upstream UI files).
+   - **Preserve upstream spot/render behavior** — when no `SpotMode::AiRemove` spot is present, CPU (`spots::apply_with_alpha_ai`) and GPU (`gpu/src/render.rs`) must match upstream identically.
+5. Proactively scan for new upstream `Spot { ... }` struct literals missing `..Default::default()` and add `mask: None` before compiling.
+
+### Step 3 — Verify (Windows Memory-Safe)
+1. Check free Windows virtual commit charge before running Cargo:
+   ```powershell
+   Get-CimInstance Win32_OperatingSystem | Select-Object FreePhysicalMemory, FreeVirtualMemory
+   ```
+   Use `-j 1` if `FreeVirtualMemory` < 10 GB, or `-j 2` if 10–40 GB (avoids `rustc`/`link.exe` commit-charge OOM `os error 1455` / `LNK1102`).
+2. Run fast static and compile gates:
+   ```powershell
+   git diff --check
+   cargo fmt --check
+   cargo xtask layers
+   cargo xtask roots
+   cargo xtask assets
+   cargo check -j 2 -p lightcraft-develop -p lightcraft-catalog -p lightcraft-pipeline -p lightcraft-ai-inpaint -p lightcraft-gpu -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli --features lightcraft-cli/ai-inpaint
+   ```
+   Also verify `lightcraft-engine` compiles **without** `ai-inpaint` (default features) so `#[cfg(feature = "ai-inpaint")]` gates stay valid.
+3. Run fast targeted tests (and broader tests if requested/budgeted):
+   ```powershell
+   cargo test -j 2 -p lightcraft-ai-inpaint -p lightcraft-develop -p lightcraft-catalog
+   cargo test -j 2 -p lightcraft-pipeline --lib spots
+   ```
+
+### Step 4 — Audit Diff, Update `LOCAL_CHANGES.md`, and Commit
+1. Audit staged changes strictly against the **pinned `$TARGET`** (not floating `upstream/main`):
+   ```powershell
+   git add -A; git reset -- LOCAL_CHANGES.md
+   git diff --cached --name-status $TARGET
+   git diff --cached --stat $TARGET
+   ```
+   Confirm 0 deleted upstream files and 0 unintended drift in protected upstream files (`crates/catalog/*`, `segment*`, `aidefringe.rs`, `files/load.rs`, `smart.rs`, `ui-egui/src/lib.rs`).
+2. Update `LOCAL_CHANGES.md` with the new synced SHA, date, any dropped fixes, and updated file table, verifying 0 missing files against `git diff --cached --name-only $TARGET`.
+3. Create two clean commits on `local-main`:
+   - **Commit 1 (code merge):** `Merge upstream/main (<short-sha>) into local-main`
+   - **Commit 2 (docs):** `docs: update LOCAL_CHANGES.md for upstream sync (<short-sha>)`
+4. Report to the user: synced SHA, any upstream fixes that superseded local changes, any new conflicts/touchpoints, and exact checks/tests run vs. not run.
