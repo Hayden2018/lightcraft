@@ -1,9 +1,9 @@
-//! Background model downloader shared by local AI features (`segment`, `inpaint`).
+//! Background model downloader for local AI Remove (`inpaint.model.*`).
 //!
 //! Progress lives in atomics and status messages behind a mutex only ever `try_lock`ed by the
 //! session so UI polls never block on the download thread.
 
-/// What the session sees of a model download (`segment.model.*`, `inpaint.model.*`).
+/// What the session sees of a model download (`inpaint.model.*`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct DownloadStatus {
     pub running: bool,
@@ -19,7 +19,7 @@ pub struct DownloadStatus {
     pub finished: bool,
 }
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "sam", feature = "ai-inpaint")))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "ai-inpaint"))]
 mod native {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -178,5 +178,5 @@ mod native {
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "sam", feature = "ai-inpaint")))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "ai-inpaint"))]
 pub(crate) use native::{Downloader, StartSpec};

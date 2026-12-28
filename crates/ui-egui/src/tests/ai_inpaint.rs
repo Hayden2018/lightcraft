@@ -50,19 +50,26 @@ fn missing_inpaint_model_opens_consent_dialog_without_downloading() {
 
 #[test]
 fn inpaint_download_ended_reports_cancel_error_and_completion() {
-    let cancelled =
-        crate::inpaint_download_ended(&DownloadStatus { error: Some("aborted".into()), cancelled: true, ..DownloadStatus::default() }).unwrap();
+    let cancelled = crate::dialogs::inpaint_model::inpaint_download_ended(&DownloadStatus {
+        error: Some("aborted".into()),
+        cancelled: true,
+        ..DownloadStatus::default()
+    })
+    .unwrap();
     assert!(!cancelled.1 && cancelled.0.starts_with("AI Remove model download stopped"), "{}", cancelled.0);
 
-    let failed =
-        crate::inpaint_download_ended(&DownloadStatus { error: Some("connection reset".into()), cancelled: false, ..DownloadStatus::default() })
-            .unwrap();
+    let failed = crate::dialogs::inpaint_model::inpaint_download_ended(&DownloadStatus {
+        error: Some("connection reset".into()),
+        cancelled: false,
+        ..DownloadStatus::default()
+    })
+    .unwrap();
     assert!(failed.1 && failed.0.starts_with("The AI Remove model download failed: "), "{}", failed.0);
 
-    let done = crate::inpaint_download_ended(&DownloadStatus { finished: true, ..DownloadStatus::default() }).unwrap();
+    let done = crate::dialogs::inpaint_model::inpaint_download_ended(&DownloadStatus { finished: true, ..DownloadStatus::default() }).unwrap();
     assert!(!done.1 && done.0.contains("FLUX.2-klein"), "{}", done.0);
 
-    assert_eq!(crate::inpaint_download_ended(&DownloadStatus::default()), None);
+    assert_eq!(crate::dialogs::inpaint_model::inpaint_download_ended(&DownloadStatus::default()), None);
 }
 
 #[test]

@@ -192,3 +192,138 @@ pub(super) fn inpaint_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, err
         ui.label(egui::RichText::new(format!("{} {e}", crate::i18n::tr("The download didn't work:"))).color(egui::Color32::from_rgb(230, 90, 80)));
     }
 }
+
+pub(super) fn inpaint_title(app: &LightcraftApp) -> &'static str {
+    let inp = &app.session.inpainter;
+    if inp.installed() {
+        "AI Remove Model"
+    } else if inpaint_by_hand(inp) {
+        "Install the AI Remove Model"
+    } else {
+        "Download the AI Remove Model?"
+    }
+}
+
+pub(super) fn inpaint_cancel_label(app: &LightcraftApp) -> &'static str {
+    let inp = &app.session.inpainter;
+    if inp.download_status().running || inp.installed() || inpaint_by_hand(inp) { "Close" } else { "Not Now" }
+}
+
+pub(super) fn inpaint_ok_label(app: &LightcraftApp, error: Option<&str>) -> &'static str {
+    let inp = &app.session.inpainter;
+    let dl = inp.download_status();
+    if inp.installed() || dl.running || inpaint_by_hand(inp) {
+        ""
+    } else if error.is_some() || dl.error.is_some() {
+        "Try Again"
+    } else {
+        "Download"
+    }
+}
+
+pub(super) fn confirm_inpaint_dialog(app: &mut LightcraftApp) -> Result<serde_json::Value, String> {
+    if app.session.inpainter.installed() {
+        return Ok(serde_json::Value::Null);
+    }
+    let r = app.run("inpaint.model.download", json!({"acknowledged": true}));
+    if r.is_ok() {
+        app.ui.inpaint_downloading = true;
+    }
+    r
+}
+
+/// What to say when a FLUX.2-klein (AI Remove) download ended while its dialog was closed.
+pub(crate) fn inpaint_download_ended(download: &lightcraft_engine::inpaint::DownloadStatus) -> Option<(String, bool)> {
+    match &download.error {
+        Some(_) if download.cancelled => {
+            Some((crate::i18n::tr("AI Remove model download stopped: it resumes where it left off next time.").to_string(), false))
+        }
+        Some(e) => Some((crate::i18n::tr_format!("The AI Remove model download failed: {e}", e = e), true)),
+        None if download.finished => Some((crate::i18n::tr("The AI Remove model (FLUX.2-klein-4B FP8) is installed and ready.").to_string(), false)),
+        None => None,
+    }
+}
+
+impl LightcraftApp {
+    /// AI Remove: apply finished background inpainting patches, surface errors, and watch model download.
+    pub(crate) fn ai_inpaint_tick(&mut self, ctx: &egui::Context) {
+        let polled = self.session.inpaint_poll();
+        if polled.changed {
+            ctx.request_repaint();
+        }
+        if let Some(e) = polled.messages.into_iter().last() {
+            self.toast_error(ctx, e);
+        }
+        let inp = &self.session.inpainter;
+        if inp.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let download = inp.download_status();
+        if download.running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        if self.ui.inpaint_downloading && !download.running {
+            self.ui.inpaint_downloading = false;
+            let open = matches!(self.ui.dialog, Some(crate::state::Dialog::InpaintModel { .. }));
+            match inpaint_download_ended(&download) {
+                _ if open => {}
+                Some((text, true)) => self.toast_error(ctx, text),
+                Some((text, false)) => self.toast(ctx, text),
+                None => {}
+            }
+        }
+    }
+
+    /// Open the dialog offering the FLUX.2-klein (AI Remove) model setup (never downloads by itself).
+    pub fn offer_inpaint_download(&mut self) {
+        if self.ui.dialog.is_none() || matches!(self.ui.dialog, Some(crate::state::Dialog::InpaintModel { .. })) {
+            self.ui.dialog = Some(crate::state::Dialog::InpaintModel { error: None });
+        }
+    }
+}
+
+/// Masking panel action converting the active mask into an AI Remove spot.
+pub(crate) fn mask_remove_object_button(app: &mut LightcraftApp, ui: &mut egui::Ui, mask_id: u32) {
+    if !lightcraft_engine::inpaint::Inpainter::AVAILABLE {
+        return;
+    }
+    ui.add_space(4.0);
+    if crate::widgets::text_button(ui, "maskRemoveObject", crate::i18n::tr("Remove Object"), false)
+        .on_hover_text(crate::i18n::tr("Remove the masked region with AI Remove"))
+        .clicked()
+    {
+        match app.run("spot.aiRemove", json!({"maskId": mask_id})) {
+            Ok(_) => {
+                app.ui.right = crate::state::RightPanel::Remove;
+                let msg = if app.session.inpainter.busy() {
+                    crate::i18n::tr("Removing masked object…")
+                } else {
+                    crate::i18n::tr("Removed masked object")
+                };
+                app.toast(ui.ctx(), msg);
+            }
+            Err(e) if app.ui.dialog.is_none() => app.toast_error(ui.ctx(), e),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Remove panel status indicator / model setup button for AI Remove.
+pub(crate) fn remove_panel_status(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings, interactive: bool) {
+    let show_ai_note = app.ui.tool == "airemove" || d.spots.iter().any(|s| s.mode == lightcraft_develop::SpotMode::AiRemove);
+    if !show_ai_note || !lightcraft_engine::inpaint::Inpainter::AVAILABLE {
+        return;
+    }
+    ui.add_space(4.0);
+    if app.session.inpainter.busy() {
+        let msg =
+            if app.session.inpainter.loaded() { crate::i18n::tr("Computing AI Remove…") } else { crate::i18n::tr("Loading AI Remove model…") };
+        ui.label(egui::RichText::new(msg).color(Tokens::get(ui.ctx()).text_dim));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    } else if !app.session.inpainter.installed()
+        && crate::widgets::text_button(ui, "removeSetupAiModel", crate::i18n::tr("Set Up AI Remove Model…"), false).clicked()
+        && interactive
+    {
+        app.offer_inpaint_download();
+    }
+}

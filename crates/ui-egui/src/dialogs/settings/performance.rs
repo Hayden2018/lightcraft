@@ -1,9 +1,13 @@
+#[path = "ai_remove.rs"]
+mod ai_remove;
+
 use super::widgets::{check, choices, heading, hint, row};
 #[cfg(not(target_arch = "wasm32"))]
 use super::widgets::{label_width, path_label};
 use super::{
     CACHE_SIZES, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, LABEL_W, LightcraftApp, PREVIEW_LIMITS, RichText, Tokens, Value, json, register,
 };
+use craft::theme::TypeRole;
 
 // --------------------------------------------------------------------------------- Performance
 
@@ -32,7 +36,8 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     // One line, the whole text on hover: the reason can be a long driver message (no adapter
     // among the backends …), and the GPU state is process-wide, so it may change between frames;
     // a hint that wrapped would move every control below it under the pointer.
-    ui.add(egui::Label::new(RichText::new(crate::i18n::tr(&status)).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&status);
+    ui.add(egui::Label::new(RichText::new(crate::i18n::tr(&status)).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim)).truncate())
+        .on_hover_text(&status);
     row(ui, t, crate::i18n::tr("Preview size"), |ui| {
         let opts: Vec<(u32, String)> =
             PREVIEW_LIMITS.iter().map(|e| (*e, if *e == 0 { crate::i18n::tr("Automatic").to_string() } else { format!("{e} px") })).collect();
@@ -86,7 +91,7 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     #[cfg(not(target_arch = "wasm32"))]
     smart_previews(app, ui, t);
     ai_masks(app, ui, t);
-    ai_remove(app, ui, t);
+    ai_remove::section(app, ui, t);
 }
 
 /// Where AI masks (SAM 3) run: the choice (`segment.settings {runOn}`), what they run on, why not on
@@ -141,79 +146,6 @@ fn ai_masks(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     );
 }
 
-/// Where AI Remove (FLUX.2-klein-4B FP8) runs: the choice (`inpaint.settings {runOn}`), what device
-/// it ran on, last spot timing, model management, and `.lcinp` cache cleanup.
-fn ai_remove(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    if !lightcraft_engine::inpaint::Inpainter::AVAILABLE {
-        return;
-    }
-    heading(ui, t, "AI Remove");
-    let current = app.session.inpainter.run_on().name();
-    let mut run_on = current;
-    if row(ui, t, "Run on", |ui| choices(ui, "settingsAiRemoveRunOn", &[("auto", "Automatic (GPU when available)"), ("cpu", "CPU")], &mut run_on))
-        && let Err(e) = app.run("inpaint.settings", json!({"runOn": run_on}))
-    {
-        app.toast(ui.ctx(), e);
-    }
-    let inp = &app.session.inpainter;
-    let b = inp.backend();
-    let device = b["device"].as_str().map_or_else(|| crate::i18n::tr("Not loaded yet").to_string(), str::to_string);
-    let text = match b["fallback"].as_str() {
-        Some(why) => format!("{device} ({why})"),
-        None => device,
-    };
-    row(ui, t, "Device", |ui| {
-        let r = ui.add(egui::Label::new(RichText::new(text.clone()).color(t.text)).truncate()).on_hover_text(text);
-        register(ui, "settings:aiRemoveDevice", r.rect);
-    });
-    let took = match b["lastMs"].as_u64() {
-        Some(ms) if ms >= 1000 => crate::i18n::tr_format!("{s:.1} s", s = ms as f64 / 1000.0),
-        Some(ms) => crate::i18n::tr_format!("{ms} ms", ms = ms),
-        None => "—".to_string(),
-    };
-    row(ui, t, "Last spot", |ui| {
-        let r = ui.label(RichText::new(took).color(t.text));
-        register(ui, "settings:aiRemoveTime", r.rect);
-    });
-    let status = if inp.installed() {
-        crate::i18n::tr("Installed (FLUX.2-klein-4B FP8)")
-    } else if inp.download_status().running {
-        crate::i18n::tr("Downloading…")
-    } else {
-        crate::i18n::tr("Not installed (~3.96 GB)")
-    };
-    row(ui, t, "Model", |ui| {
-        let r = ui.label(RichText::new(status).color(t.text));
-        register(ui, "settings:aiRemoveModel", r.rect);
-        if super::controls::button(ui, "settingsAiRemoveModel", "Manage Model…", true) {
-            app.ui.dialog = Some(crate::state::Dialog::InpaintModel { error: None });
-        }
-        if super::controls::button(ui, "settingsAiRemoveClearCache", "Clear Cache", true) {
-            match app.run("inpaint.cache.clear", json!({})) {
-                Ok(v) => {
-                    let n = v["deleted"].as_u64().unwrap_or(0);
-                    let msg = if n == 0 {
-                        crate::i18n::tr("AI Remove cache is already empty").to_string()
-                    } else {
-                        crate::i18n::tr_format!("Cleared {n} AI Remove patch{}", if n == 1 { "" } else { "es" }, n = n)
-                    };
-                    app.toast(ui.ctx(), msg);
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
-            }
-        }
-    });
-    hint(
-        ui,
-        t,
-        crate::i18n::tr(if cfg!(target_os = "macos") {
-            "Automatic runs FLUX.2-klein-4B FP8 on the Mac's graphics card. Choose CPU if AI Remove fails there."
-        } else {
-            "AI Remove runs FLUX.2-klein-4B FP8 locally on the graphics card unless CPU is chosen or “Use the GPU for rendering” is off."
-        }),
-    );
-}
-
 /// Settings ▸ Performance ▸ Prepare photos in the background (notes 47 and 48): per mode, what
 /// is made ready before the user gets to it (`prefs.backgroundPrep`), app-wide or for this library.
 fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
@@ -223,9 +155,10 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui,
         t,
         crate::i18n::tr(
-            "While you go through photos in the loupe, the next ones are made ready before you reach them, and when the computer is otherwise idle the previews of every photo in view are built. The photo on screen always comes first; the work shows in the activity list, where it can be stopped.",
+            "Photos ahead sets a maximum. The loupe prepares fewer photos when memory is tight. Choose Off to prepare only the current photo. When the computer is idle, LightCraft builds previews for the selected scope. Interrupted builds can resume once the view settles, even in the grid after reopening the library. Stop a build in the activity list to prevent it from resuming.",
         ),
     );
+    hint(ui, t, crate::i18n::tr("While faces are being found, the previews of every photo in view wait, and are built once that is done."));
     let own = app.session.prep.library.is_some();
     let lib_open = app.session.library.is_some();
     if lib_open {
@@ -245,18 +178,19 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let cur = app.session.prep_settings();
     let mut patch: Option<Value> = None;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let scopes = [(Scope::All, "Every photo"), (Scope::Marked, "Picks, rated and labelled"), (Scope::OnScreen, "Only the photo on screen")];
     for (mode, key, title) in [(Mode::Culling, "culling", "Culling (a folder before import)"), (Mode::Library, "library", "Library")] {
         let m = cur.mode(mode);
-        ui.add_space(4.0);
-        ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(12.0)).color(t.text));
+        ui.add_space(gap.row);
+        ui.label(RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
         let mut previews = m.previews;
         row(ui, t, crate::i18n::tr("Previews"), |ui| {
             if check(ui, &format!("settings.prep.{key}.previews"), &mut previews, "Build previews for every photo in view") {
                 patch = Some(json!({key: {"previews": previews}}));
             }
         });
-        hint(ui, t, crate::i18n::tr("Starts once you step through a few photos. Uses about 1.5 MB of disk a photo, and the computer's spare time."));
+        hint(ui, t, crate::i18n::tr("Starts once you step through a few photos. Larger loupe previews use more disk space."));
         let mut ahead = m.ahead;
         row(ui, t, crate::i18n::tr("Photos ahead"), |ui| {
             let opts = [(0u8, "Off"), (3, "3"), (5, "5"), (10, "10"), (20, "20")];
@@ -271,8 +205,8 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     }
-    ui.add_space(4.0);
-    ui.label(RichText::new(crate::i18n::tr("Editing")).font(t.semibold(12.0)).color(t.text));
+    ui.add_space(gap.row);
+    ui.label(RichText::new(crate::i18n::tr("Editing")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     let mut ahead = cur.develop.ahead;
     row(ui, t, crate::i18n::tr("Photos ahead"), |ui| {
         let opts = [(0u8, "Off"), (1, "1"), (2, "2"), (3, "3"), (5, "5")];
@@ -328,7 +262,7 @@ fn smart_previews(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             "settingsSmartFolder",
             &path,
             egui::TextStyle::Body.resolve(ui.style()),
-            if available { t.text } else { t.reject },
+            if available { t.text } else { t.error },
             if custom { 0.0 } else { label_width(ui, "(library default)", egui::TextStyle::Body) },
         );
         if !custom {
@@ -386,18 +320,23 @@ fn smart_previews(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         match r {
             Ok(v) => {
                 let failed = v["failed"].as_array().map_or(0, Vec::len);
-                let msg = match (existing, v["handled"].as_u64().unwrap_or(0)) {
-                    (_, 0) => "Smart previews folder changed".to_string(),
-                    ("move", n) => format!("Smart previews folder changed; moved {n}"),
-                    ("discard", n) => format!("Smart previews folder changed; deleted {n}"),
-                    _ => "Smart previews folder changed".to_string(),
-                };
+                let msg = smart_previews_moved(existing, v["handled"].as_u64().unwrap_or(0));
                 app.toast(ui.ctx(), if failed > 0 { crate::i18n::tr_format!("{msg} ({failed} failed)", failed = failed, msg = msg) } else { msg });
             }
             Err(e) => app.toast(ui.ctx(), e),
         }
     }
     hint(ui, t, crate::i18n::tr("Keep it on a drive with room: smart previews are about 1 MB per photo. The thumbnail cache stays in the library."));
+}
+
+/// The toast after the smart previews folder changed, in the UI language: how many previews were
+/// moved or deleted (`existing` is the choice Existing previews made).
+fn smart_previews_moved(existing: &str, handled: u64) -> String {
+    match (existing, handled) {
+        ("move", n) if n > 0 => crate::i18n::tr_format!("Smart previews folder changed; moved {n}", n = n),
+        ("discard", n) if n > 0 => crate::i18n::tr_format!("Smart previews folder changed; deleted {n}", n = n),
+        _ => crate::i18n::tr("Smart previews folder changed").to_string(),
+    }
 }
 
 /// The cache size limit saved in the settings, as an option of its own when the list doesn't offer
@@ -448,7 +387,7 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
     heading(ui, t, "Preview cache");
     let cur = app.session.cache_mb;
     row(ui, t, crate::i18n::tr("Size limit"), |ui| {
-        let gb = lightcraft_engine::media::default_disk_cache_bytes(app.session.catalog.len()).div_ceil(1 << 30);
+        let gb = app.session.automatic_cache_bytes().div_ceil(1 << 30);
         let auto = format!("{} ({gb} GB)", crate::i18n::tr("Automatic"));
         let custom = custom_cache_option(cur);
         let mut opts =
@@ -466,7 +405,7 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         ui,
         t,
         crate::i18n::tr(
-            "Grid thumbnails and the previews the loupe shows, kept on disk so photos open at once next time. Automatic makes room for every photo in this library (about 1.5 MB a photo). 50 GB: normal · 200 GB: better, for several weddings or large shoots.",
+            "Grid thumbnails and loupe previews stay on disk so photos open faster next time. Automatic estimates the space needed from the number of photos in this library and the size of the previews.",
         ),
     );
     let used = app.session.media.rendered.disk().map(|d| d.size());

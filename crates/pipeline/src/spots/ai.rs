@@ -72,6 +72,35 @@ impl PartialEq for AiPatches {
     }
 }
 
+thread_local! {
+    static CURRENT_AI_SPOTS: std::cell::RefCell<Option<Arc<AiPatches>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Read the active render's AI removal patches bound on the current thread via [`AiSpotsGuard`].
+pub(crate) fn current_ai_spots() -> Option<Arc<AiPatches>> {
+    CURRENT_AI_SPOTS.with(|cell| cell.borrow().clone())
+}
+
+/// Scoped thread-local binding for precomputed AI removal patches during a render pass.
+/// Restores any previous binding on drop (including early returns and unwinds), keeping
+/// `SourceInfo` free of extra fields.
+pub struct AiSpotsGuard(Option<Arc<AiPatches>>);
+
+impl AiSpotsGuard {
+    pub fn enter(patches: Option<Arc<AiPatches>>) -> Self {
+        let prev = CURRENT_AI_SPOTS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), patches));
+        Self(prev)
+    }
+}
+
+impl Drop for AiSpotsGuard {
+    fn drop(&mut self) {
+        CURRENT_AI_SPOTS.with(|cell| {
+            *cell.borrow_mut() = self.0.take();
+        });
+    }
+}
+
 /// Invertible per-crop linear Rec.2020 ↔ sRGB `[0, 1]` transfer with optional HDR highlight shoulder.
 #[derive(Clone, Copy, Debug)]
 pub struct CropTransfer {
@@ -740,11 +769,7 @@ mod tests {
                 op: lightcraft_develop::MaskOp::Add,
                 invert: false,
             }],
-            invert: false,
-            visible: true,
-            on_photo: false,
-            refine: 0.0,
-            adjust: lightcraft_develop::LocalAdjustments::default(),
+            ..Default::default()
         };
         let alpha = crate::evaluate_mask_canonical(&src, &crate::SourceInfo::default(), &ds, &mask, 128);
         assert_eq!((alpha.width, alpha.height), (128, 64), "canonical evaluation must keep photo aspect ratio");

@@ -6,6 +6,7 @@
 //! (including renders of photos with already-cached `.lcinp` patches) works normally.
 
 pub mod cache;
+mod download;
 #[cfg(feature = "ai-inpaint")]
 pub(crate) mod worker;
 
@@ -92,7 +93,7 @@ struct Settings {
 }
 
 /// Download progress status (also available without the `ai-inpaint` feature).
-pub use crate::download::DownloadStatus;
+pub use download::DownloadStatus;
 
 /// What [`Session::inpaint_poll`] did on this frame.
 #[derive(Debug, Default)]
@@ -204,7 +205,7 @@ pub struct Inpainter {
     #[cfg(feature = "ai-inpaint")]
     worker: Arc<worker::Worker>,
     #[cfg(feature = "ai-inpaint")]
-    download: crate::download::Downloader,
+    download: download::Downloader,
     #[cfg(feature = "ai-inpaint")]
     results: (std::sync::mpsc::Sender<worker::Outcome>, std::sync::mpsc::Receiver<worker::Outcome>),
 }
@@ -226,7 +227,7 @@ impl Default for Inpainter {
             #[cfg(feature = "ai-inpaint")]
             worker: Arc::new(worker::Worker::default()),
             #[cfg(feature = "ai-inpaint")]
-            download: crate::download::Downloader::default(),
+            download: download::Downloader::default(),
             #[cfg(feature = "ai-inpaint")]
             results: std::sync::mpsc::channel(),
         }
@@ -608,7 +609,7 @@ impl Session {
             if mirrors.is_empty() {
                 return Err("no download mirror is configured for the AI Remove model".into());
             }
-            self.inpainter.download.start(crate::download::StartSpec {
+            self.inpainter.download.start(download::StartSpec {
                 thread_name: "lc-inpaint-dl",
                 log_label: "FLUX.2-klein",
                 files: lightcraft_ai_inpaint::fetch::FLUX2_KLEIN_FILES,
