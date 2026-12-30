@@ -6,7 +6,7 @@ This document summarizes the local features carried in this repository on top of
 - **Synced upstream commit (`storytold/lightcraft` `main`):** `154ee4b97` (2026-12-28)
 - **Active local feature:** Local AI Object Removal (`feat/ai-inpaint` — pure-Rust FLUX.2-klein-4B FP8)
 - **Previously local fix dropped (fixed upstream):** `fix/preset-dock` — upstream fixed collapsed flyout scrolling / scrollbar-`NaN` in PR #6028 (`bd3699591`) and `61cf0f9b5`, with acceptance tests covering Tools, Presets, and Library flyouts.
-- **Code diff vs. upstream `154ee4b97` (excluding this file):** 70 files changed (24 added, 46 modified, 0 deleted; +9,326 / -56 lines). **~95% of added lines (+8,847)** live in 24 local-only files; existing upstream files carry only **+479 / -56 lines** of thin integration hooks.
+- **Code diff vs. upstream `154ee4b97` (excluding this file):** 70 files changed (24 added, 46 modified, 0 deleted; +10,125 / -56 lines). **~95% of added lines (+9,643)** live in 24 local-only files; existing upstream files carry only **+482 / -56 lines** of thin integration hooks.
 
 ---
 
@@ -25,7 +25,7 @@ Adds fully local, non-destructive AI object removal (**AI Remove**) built in pur
   - Keeps transformer weights packed in FP8 on GPU with L2-swizzled GEMM, head-major Flash Attention, bounded staging upload flushes, non-blocking TDR-safe command submission, crash sentinel / shutdown gate guards, and automatic CPU fallback on GPU error.
 - **Non-destructive pipeline & `.lcinp` cache (`crates/develop`, `crates/pipeline`, `crates/engine`):**
   - Adds `SpotMode::AiRemove` and optional `Spot.mask: Option<SegMask>` so AI Remove works both with painted brush strokes (continuous polyline distance + resolution-scaled outside feathering) and mask-backed selections (e.g., SAM 3 Object / Describe masks).
-  - Runs inference via an invertible scene-linear Rec.2020 ↔ sRGB HDR transfer (`CropTransfer`), stores cached scene-linear pre-WB patches in `<library>/inpaint/<key>.lcinp` (compressed IEEE-754 f16 with FNV-1a checksum and hostile-input bounds, cache version `ai-inpaint-4`), and composites patches in both CPU and GPU render pipelines so post-removal WB, exposure, tone, crop, and opacity edits stay instant.
+  - Runs inference via an invertible working-view scene-linear Rec.2020 ↔ sRGB transfer (`CropTransfer` with live WB/exposure normalization, invertible wide-gamut chroma compression, ratio-preserving HDR highlight rolloff, and signed shadow preservation) followed by smooth low-frequency perceptual OkLab harmonization (`harmonize_ai_patch`) against the unmasked dilation ring. Stores cached scene-linear pre-WB patches in `<library>/inpaint/<key>.lcinp` (compressed IEEE-754 f16 with FNV-1a checksum and hostile-input bounds, cache version `ai-inpaint-5` with seamless read-only `ai-inpaint-4` stand-in fallback and automatic cleanup on upgrade, complete pre-spot `spot_key` hashing, and AI Denoise source parity), and composites patches in both CPU and GPU render pipelines so post-removal WB, exposure, tone, crop, and opacity edits stay instant.
   - Runs interactive patches in a background worker with real stage-level progress reporting and model-loading feedback, and resolves uncached patches synchronously on export.
   - Configures model directory via `$LIGHTCRAFT_INPAINT_DIR` (default `<config>/models/flux2-klein`), mirrors via `LIGHTCRAFT_INPAINT_MIRRORS` / `inpaint-mirrors.txt`, and device settings in `inpaint-settings.json`.
   - Registers engine commands: `spot.aiRemove`, `inpaint.model.status`, `inpaint.model.download`, `inpaint.model.cancel`, `inpaint.model.install`, `inpaint.model.remove`, `inpaint.settings`, `inpaint.cache.clear`, and `inpaint.pump`.
@@ -82,9 +82,9 @@ To keep future upstream syncs low-friction, local code is structured to avoid mu
 ### Rendering Pipeline & GPU (`crates/pipeline`, `crates/gpu`, 16 files)
 | Status | File | Summary |
 | --- | --- | --- |
-| Added | `crates/pipeline/src/spots/ai.rs` | `AiPatch`, `AiPatches`, `AiSpotsGuard` scoped binding, invertible `CropTransfer`, mask/polyline rasterization, elliptical dilation, and `apply_ai_spot` compositing. |
+| Added | `crates/pipeline/src/spots/ai.rs` | `AiPatch`, `AiPatches`, `AiSpotsGuard` scoped binding, invertible working-view wide-gamut/HDR `CropTransfer`, smooth low-frequency OkLab `harmonize_ai_patch`, mask/polyline rasterization, elliptical dilation, and `apply_ai_spot` compositing. |
 | Modified | `crates/pipeline/src/lib.rs` | Read `spots::current_ai_spots()` into `Plan`, mix into `pre_nr_key`, pass AI patches to `spots::apply_with_alpha_ai`, and expose canonical mask evaluation + `inpaint_tap`. |
-| Modified | `crates/pipeline/src/spots.rs` | Skip `AiRemove` in `layout()`, add `apply_with_alpha_ai` wrapper preserving upstream `apply_with_alpha`, and add `mask: None` to test `Spot` literals. |
+| Modified | `crates/pipeline/src/spots.rs` | Re-export `harmonize_ai_patch`, skip `AiRemove` in `layout()`, add `apply_with_alpha_ai` wrapper preserving upstream `apply_with_alpha`, and add `mask: None` to test `Spot` literals. |
 | Modified | `crates/pipeline/src/spots/pinned.rs` | Add `mask: None` to test `Spot` literal. |
 | Modified | `crates/pipeline/src/tests_signed_retouch.rs` | Add `mask: None` to test `Spot` literal. |
 | Modified | `crates/pipeline/src/tests_window.rs` | Add `mask: None` to test `Spot` literals. |
@@ -103,10 +103,10 @@ To keep future upstream syncs low-friction, local code is structured to avoid mu
 | Status | File | Summary |
 | --- | --- | --- |
 | Modified | `crates/engine/Cargo.toml` | Add optional `ai-inpaint` feature wiring `lightcraft-ai-inpaint` and `lightcraft-gpu/ai-inpaint`. |
-| Added | `crates/engine/src/inpaint.rs` | `Inpainter` state, model management, settings persistence, patch resolution, scheduling, polling, and export build recipe (`ForRender`). |
-| Added | `crates/engine/src/inpaint/cache.rs` | `.lcinp` binary patch cache reader/writer, self-contained `fnv`/`f16` helpers, stable `spot_key` hashing, and atomic writes. |
+| Added | `crates/engine/src/inpaint.rs` | `Inpainter` state, model management, settings persistence, patch resolution (with read-only `v4` stand-in fallback), scheduling, polling, and export build recipe (`ForRender`). |
+| Added | `crates/engine/src/inpaint/cache.rs` | `.lcinp` binary patch cache reader/writer (`ai-inpaint-5` + `v4` stand-in key), self-contained `fnv`/`f16` helpers, pre-spot `spot_key` hashing, and atomic writes. |
 | Added | `crates/engine/src/inpaint/download.rs` | Self-contained background model downloader for FLUX.2-klein (leaving `segment/download.rs` untouched). |
-| Added | `crates/engine/src/inpaint/worker.rs` | Background inference worker thread, queue management, and stage-level activity progress updates. |
+| Added | `crates/engine/src/inpaint/worker.rs` | Background inference worker thread, AI Denoise source parity, working-view + OkLab patch computation, superseded `v4` cache cleanup, and stage-level activity progress updates. |
 | Added | `crates/engine/src/cmd/inpaint.rs` | Engine commands: `spot.aiRemove`, `inpaint.model.*`, `inpaint.settings`, `inpaint.cache.clear`, and `inpaint.pump`. |
 | Modified | `crates/engine/src/cmd.rs` | Register `cmd::inpaint` module and specs. |
 | Modified | `crates/engine/src/cmd/film_defects.rs` | Add `mask: None` to `Spot` literal. |
