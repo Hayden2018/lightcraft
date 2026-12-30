@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use lightcraft_ai_inpaint::{Flux2Klein, InpaintProvider, InpaintRequest, MAX_SIDE, snapped_size};
 use lightcraft_develop::{DevelopSettings, Spot, SpotMode};
-use lightcraft_pipeline::spots::{AiCompositeCtx, AiPatch, AiPatches, CropTransfer, HealMethod, ai_spot_box, apply_ai_spot, rasterize_spot_mask};
+use lightcraft_pipeline::spots::{
+    AiCompositeCtx, AiPatch, AiPatches, CropTransfer, HealMethod, ai_spot_box, apply_ai_spot, harmonize_ai_patch, rasterize_spot_mask,
+};
 use lightcraft_pipeline::{RenderRequest, SourceInfo};
 use lightcraft_raster::Rgb32f;
 use lightcraft_raster::resample::{Filter, resize};
@@ -60,6 +62,8 @@ pub struct Job {
     /// Already-ready AI patches for spots earlier than `spot_idx`, if any.
     pub prior_ai: Option<Arc<AiPatches>>,
     pub cache_path: Option<PathBuf>,
+    /// Superseded legacy (`ai-inpaint-4`) cache file to remove once `cache_path` is written.
+    pub supersedes_path: Option<PathBuf>,
     pub epoch: Arc<Mutex<u64>>,
     pub epoch_at: u64,
     pub reply: mpsc::Sender<Outcome>,
@@ -271,8 +275,12 @@ fn run_one(job: &Job, loaded: &mut Option<Loaded>, shared: &Shared) -> Result<Ai
     let t0 = Instant::now();
     let patch = compute_patch_from_source(model.as_ref(), &job.source, &job.info, &job.settings, job.spot_idx, job.prior_ai.as_deref(), progress_cb)?;
     let elapsed_ms = t0.elapsed().as_millis() as u64;
-    if let Some(path) = &job.cache_path {
-        let _ = cache::write_patch(path, job.key, &patch, &job.epoch, job.epoch_at);
+    if let Some(path) = &job.cache_path
+        && cache::write_patch(path, job.key, &patch, &job.epoch, job.epoch_at).is_ok()
+        && let Some(old) = &job.supersedes_path
+        && old != path
+    {
+        let _ = std::fs::remove_file(old);
     }
     let mut b = shared.backend.lock().unwrap_or_else(PoisonError::into_inner);
     b.device = Some(model.device_name());
@@ -297,7 +305,7 @@ pub fn compute_patch_from_source(
         return Err("spot is not an AI Remove spot".into());
     }
     let decoded = source.load_source()?;
-    let src = decoded.image.clone();
+    let src = decoded.image_for(settings.denoise_amount());
     let info = decoded.info_or(info.clone());
     let long = src.width.max(src.height);
     let req = RenderRequest { apply_crop: false, ..RenderRequest::fit(long, long) };
@@ -318,18 +326,25 @@ pub fn compute_patch_from_source(
             }
         }
     }
-    compute_spot_patch(provider, &tap, &frame, ppl, spot, on_progress)
+    let effective = settings.effective();
+    let wb = lightcraft_pipeline::local::wb_matrix_for(&info, &effective);
+    let exposure_ev = effective.light.exposure as f32;
+    compute_spot_patch(provider, &tap, &frame, ppl, spot, (wb, exposure_ev), on_progress)
 }
 
-/// Run adaptive-context HDR crop inpainting on scene-linear Rec.2020 `tap` for one AI Remove `spot`.
+/// Run adaptive-context HDR crop inpainting on scene-linear Rec.2020 `tap` for one AI Remove
+/// `spot` with working-view white balance and exposure hints `(wb, exposure_ev)` applied
+/// invertibly around inference and low-frequency OkLab harmonization.
 pub fn compute_spot_patch(
     provider: &dyn InpaintProvider,
     tap: &Rgb32f,
     frame: &lightcraft_pipeline::geometry::Frame,
     ppl: f64,
     spot: &Spot,
+    view: (Option<[[f32; 3]; 3]>, f32),
     on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
 ) -> Result<AiPatch, String> {
+    let (wb, exposure_ev) = view;
     let (fw, fh) = (tap.width, tap.height);
     if fw == 0 || fh == 0 {
         return Err("empty photo buffer".into());
@@ -383,15 +398,16 @@ pub fn compute_spot_patch(
     let model_dilate_r = if spot.mask.is_some() { MODEL_DILATE_SEG_PX } else { MODEL_DILATE_BRUSH_PX };
     let seed = spot_seed(spot);
 
-    // Store FLUX.2-klein's decoded crop directly (no log-domain Laplace membrane pinning or
-    // synthetic grain injection, which create edge halos on textured VAE transitions).
+    // Run FLUX.2-klein inside an invertible working-view HDR/wide-gamut transfer, then apply
+    // smooth low-frequency OkLab harmonization against the clean dilation ring to eliminate
+    // residual VAE + 4-step FP8 diffusion color drift without edge halos.
     let patch_rgb = if cw <= MAX_SIDE && ch <= MAX_SIDE {
         // Native 1:1 sensor resolution: if the whole photo is smaller than (iw, ih), border-clamp
         // both RGB and mask (only repeats the 1-px outer border, never mirrors interior objects).
         let (in_img, base_mask) =
             if cw == iw && ch == ih { (crop.clone(), orig_mask) } else { (edge_pad_rgb(&crop, iw, ih), edge_pad_mask(&orig_mask, cw, ch, iw, ih)) };
         let in_mask = dilate_mask_ellipse(&base_mask, iw, ih, model_dilate_r);
-        let xfer = CropTransfer::measure(&in_img, &in_mask);
+        let xfer = CropTransfer::measure_with_view(&in_img, &in_mask, wb, exposure_ev);
         let rgb_chw = xfer.encode_chw(&in_img);
         if let Some(cb) = on_progress {
             cb(8, 100);
@@ -400,14 +416,16 @@ pub fn compute_spot_patch(
             .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &in_mask, width: iw, height: ih, seed: Some(seed), on_progress })
             .map_err(|e| e.to_string())?;
         let decoded = xfer.decode_chw(&out.rgb_chw, iw, ih);
-        extract_crop(&decoded, 0, 0, cw, ch)
+        let harmonized = harmonize_ai_patch(&in_img, &decoded, &base_mask, &in_mask, (cw, ch), &xfer);
+        extract_crop(&harmonized, 0, 0, cw, ch)
     } else {
         // Oversized crop (> 768 px): downscale with strictly non-negative Bilinear filter (zero
         // Lanczos negative-lobe ringing across the object boundary), then dilate elliptically in
         // model space so the 16 px latent seam stays safely outside the composite feather ramp.
         let small_img = resize(&crop, iw, ih, Filter::Bilinear);
-        let small_mask = dilate_mask_ellipse(&resample_mask_max(&orig_mask, cw, ch, iw, ih), iw, ih, model_dilate_r);
-        let xfer = CropTransfer::measure(&small_img, &small_mask);
+        let small_orig_mask = resample_mask_max(&orig_mask, cw, ch, iw, ih);
+        let small_mask = dilate_mask_ellipse(&small_orig_mask, iw, ih, model_dilate_r);
+        let xfer = CropTransfer::measure_with_view(&small_img, &small_mask, wb, exposure_ev);
         let rgb_chw = xfer.encode_chw(&small_img);
         if let Some(cb) = on_progress {
             cb(8, 100);
@@ -416,13 +434,14 @@ pub fn compute_spot_patch(
             .inpaint(&InpaintRequest { rgb_chw: &rgb_chw, mask: &small_mask, width: iw, height: ih, seed: Some(seed), on_progress })
             .map_err(|e| e.to_string())?;
         let decoded_small = xfer.decode_chw(&out.rgb_chw, iw, ih);
+        let harmonized_small = harmonize_ai_patch(&small_img, &decoded_small, &small_orig_mask, &small_mask, (iw, ih), &xfer);
         if cw <= MAX_PATCH_SIDE && ch <= MAX_PATCH_SIDE {
-            resize(&decoded_small, cw, ch, Filter::Mitchell)
+            resize(&harmonized_small, cw, ch, Filter::Mitchell)
         } else {
             let scale = MAX_PATCH_SIDE as f64 / cw.max(ch) as f64;
             let pw = ((cw as f64 * scale).round() as usize).clamp(iw, MAX_PATCH_SIDE);
             let ph = ((ch as f64 * scale).round() as usize).clamp(ih, MAX_PATCH_SIDE);
-            resize(&decoded_small, pw, ph, Filter::Mitchell)
+            resize(&harmonized_small, pw, ph, Filter::Mitchell)
         }
     };
 
@@ -655,8 +674,87 @@ mod tests {
             };
             let frame = Frame::new(fw, fh, &ds, false);
             let ppl = frame.px_per_long(fw);
-            let patch = compute_spot_patch(&provider, &img, &frame, ppl, &spot, None).unwrap();
+            let patch = compute_spot_patch(&provider, &img, &frame, ppl, &spot, (None, 0.0), None).unwrap();
             assert!(patch.width <= 2048 && patch.height <= 2048, "patch exceeded MAX_PATCH_SIDE: {}x{}", patch.width, patch.height);
+        }
+    }
+
+    struct BiasedProvider {
+        bias_srgb: [f32; 3],
+    }
+
+    impl InpaintProvider for BiasedProvider {
+        fn id(&self) -> &str {
+            "biased-test"
+        }
+
+        fn supports_variations(&self) -> bool {
+            false
+        }
+
+        fn inpaint(&self, req: &InpaintRequest<'_>) -> lightcraft_ai_inpaint::Result<InpaintOutput> {
+            let hw = req.width * req.height;
+            // Reconstruct the true surrounding background color from unmasked pixels, then inject
+            // a constant sRGB color/luminance bias across the entire dilated model mask (simulating
+            // FLUX.2 4-step FP8 + AutoencoderKLFlux2 drift).
+            let mut bg = [0.0f64; 3];
+            let mut n = 0usize;
+            for i in 0..hw {
+                if req.mask[i] < 0.5 {
+                    for c in 0..3 {
+                        bg[c] += f64::from(req.rgb_chw[c * hw + i]);
+                    }
+                    n += 1;
+                }
+            }
+            let bg = bg.map(|s| (s / n.max(1) as f64) as f32);
+            let mut out = req.rgb_chw.to_vec();
+            for i in 0..hw {
+                if req.mask[i] >= 0.5 {
+                    for c in 0..3 {
+                        out[c * hw + i] = (bg[c] + self.bias_srgb[c]).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            Ok(InpaintOutput { rgb_chw: out, width: req.width, height: req.height })
+        }
+    }
+
+    #[test]
+    fn compute_spot_patch_with_view_cancels_provider_color_bias_under_wb_and_exposure() {
+        // Dark underexposed, strongly warm pre-WB RAW background + contrasting sign inside mask.
+        let bg_pre_wb = [0.07f32, 0.04, 0.015];
+        let sign = [0.45f32, 0.35, 0.02];
+        let (fw, fh) = (512, 512);
+        let mut img = Rgb32f::filled(fw, fh, bg_pre_wb);
+        for y in 236..276 {
+            for x in 236..276 {
+                img.set(x, y, sign);
+            }
+        }
+        let spot = Spot {
+            mode: SpotMode::AiRemove,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 0.06,
+            feather: 40.0,
+            opacity: 100.0,
+            source_offset: None,
+            mask: None,
+        };
+        let ds = DevelopSettings::default();
+        let frame = Frame::new(fw, fh, &ds, false);
+        let ppl = frame.px_per_long(fw);
+        let wb = [[0.65, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.2]];
+        let provider = BiasedProvider { bias_srgb: [0.03, -0.015, -0.025] };
+        let patch = compute_spot_patch(&provider, &img, &frame, ppl, &spot, (Some(wb), 1.5), None).unwrap();
+
+        // Sample the center of the filled spot and apply the live WB matrix as `apply_ai_spot` does.
+        let got_pre = patch.sample_norm(0.5, 0.5);
+        let apply_wb = |v: [f32; 3]| [wb[0][0] * v[0], wb[1][1] * v[1], wb[2][2] * v[2]];
+        let got_wb = apply_wb(got_pre);
+        let want_wb = apply_wb(bg_pre_wb);
+        for c in 0..3 {
+            assert!((got_wb[c] - want_wb[c]).abs() < 0.004, "post-WB patch channel {c} drifted from background: got {got_wb:?} vs want {want_wb:?}");
         }
     }
 }

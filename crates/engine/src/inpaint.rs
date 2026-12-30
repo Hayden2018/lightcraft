@@ -126,6 +126,14 @@ impl ForRender {
     }
 }
 
+/// Per-spot cache metadata carried by [`ExportRecipe`].
+#[derive(Clone)]
+pub struct ExportSpot {
+    pub key: u64,
+    pub cache_path: Option<PathBuf>,
+    pub supersedes_path: Option<PathBuf>,
+}
+
 /// Detached recipe for building missing AI Remove patches synchronously during export.
 #[derive(Clone)]
 pub struct ExportRecipe {
@@ -135,7 +143,7 @@ pub struct ExportRecipe {
     pub source: SourceRef,
     pub info: SourceInfo,
     pub settings: Arc<DevelopSettings>,
-    pub spot_keys: Vec<Option<(u64, Option<PathBuf>)>>,
+    pub spot_keys: Vec<Option<ExportSpot>>,
     pub ready: Vec<Option<Arc<AiPatch>>>,
     pub epoch: Arc<Mutex<u64>>,
     pub epoch_at: u64,
@@ -148,22 +156,23 @@ impl ExportRecipe {
     fn make(&self) -> Result<Arc<AiPatches>, String> {
         let mut patches = self.ready.clone();
         for (idx, entry) in self.spot_keys.iter().enumerate() {
-            let Some((key, cache_path)) = entry else { continue };
+            let Some(spot) = entry else { continue };
             if patches.get(idx).and_then(|p| p.as_ref()).is_some() {
                 continue;
             }
-            let prior = Arc::new(AiPatches { key: *key, patches: patches.clone() });
+            let prior = Arc::new(AiPatches { key: spot.key, patches: patches.clone() });
             let (dummy_tx, _) = std::sync::mpsc::channel();
             let job = worker::Job {
                 spot_idx: idx,
-                key: *key,
+                key: spot.key,
                 dir: self.dir.clone(),
                 cpu: self.cpu,
                 source: self.source.clone(),
                 info: self.info.clone(),
                 settings: self.settings.clone(),
                 prior_ai: Some(prior),
-                cache_path: cache_path.clone(),
+                cache_path: spot.cache_path.clone(),
+                supersedes_path: spot.supersedes_path.clone(),
                 epoch: self.epoch.clone(),
                 epoch_at: self.epoch_at,
                 reply: dummy_tx,
@@ -479,9 +488,13 @@ impl Session {
         Some(patch)
     }
 
+    fn inpaint_key_available(&self, key: u64) -> bool {
+        self.inpainter.ready.iter().any(|(rk, _)| *rk == key) || self.inpaint_patch_path(key).is_some_and(|path| path.is_file())
+    }
+
     /// Salt mixed into view/thumbnail cache keys when ready AI Remove patches exist (in memory or
     /// on disk) for `p`. Matches the key computed by [`Self::inpaint_for_render`] across restarts
-    /// and RAM LRU evictions.
+    /// and RAM LRU evictions, including read-only `ai-inpaint-4` stand-ins while upgrading to v5.
     pub(crate) fn inpaint_salt(&self, p: &Photo) -> u64 {
         if !p.develop.spots.iter().any(|sp| sp.mode == SpotMode::AiRemove) {
             return 0;
@@ -492,10 +505,15 @@ impl Session {
         for (i, sp) in p.develop.spots.iter().enumerate() {
             if sp.mode == SpotMode::AiRemove {
                 let k = cache::spot_key(p, &p.develop, i, &tag);
-                let available = self.inpainter.ready.iter().any(|(rk, _)| *rk == k) || self.inpaint_patch_path(k).is_some_and(|path| path.is_file());
-                if available {
+                if self.inpaint_key_available(k) {
                     h.u64(k);
                     any = true;
+                } else {
+                    let v4 = cache::spot_key_v4(p, &p.develop, i, &tag);
+                    if self.inpaint_key_available(v4) {
+                        h.u64(v4);
+                        any = true;
+                    }
                 }
             }
         }
@@ -504,32 +522,44 @@ impl Session {
 
     /// Resolve AI Remove patches for a render or export of `p` with `settings`.
     ///
-    /// When `make == false` (interactive previews/loupe/thumbnails), returns whatever patches are
-    /// ready without blocking. When `make == true` (exports), missing patches either build
-    /// synchronously with the installed model or return an explicit missing-model error (never
-    /// silently exporting unedited pixels).
+    /// When `make == false` (interactive previews/loupe/thumbnails), returns ready `ai-inpaint-5`
+    /// patches without blocking, falling back to an existing `ai-inpaint-4` patch as a seamless
+    /// stand-in while the photo upgrades in the background. When `make == true` (exports), missing
+    /// `ai-inpaint-5` patches build synchronously (and remove any superseded `ai-inpaint-4` file)
+    /// or return an explicit missing-model error.
     pub(crate) fn inpaint_for_render(&mut self, p: &Photo, settings: &DevelopSettings, make: bool) -> Result<Option<ForRender>, String> {
         if !settings.spots.iter().any(|sp| sp.mode == SpotMode::AiRemove) {
             return Ok(None);
         }
         let tag = self.inpainter.model_tag();
         let mut patches: Vec<Option<Arc<AiPatch>>> = Vec::with_capacity(settings.spots.len());
-        let mut spot_keys: Vec<Option<(u64, Option<PathBuf>)>> = Vec::with_capacity(settings.spots.len());
+        let mut spot_keys: Vec<Option<ExportSpot>> = Vec::with_capacity(settings.spots.len());
         let mut missing = false;
         let mut any_ready = false;
         let mut h = Hasher128::new();
         for (i, sp) in settings.spots.iter().enumerate() {
             if sp.mode == SpotMode::AiRemove {
                 let k = cache::spot_key(p, settings, i, &tag);
+                let v4 = cache::spot_key_v4(p, settings, i, &tag);
                 let path = self.inpaint_patch_path(k);
-                spot_keys.push(Some((k, path)));
+                let supersedes_path = (v4 != k).then(|| self.inpaint_patch_path(v4)).flatten();
+                spot_keys.push(Some(ExportSpot { key: k, cache_path: path, supersedes_path }));
                 if let Some(patch) = self.inpaint_get(k) {
                     h.u64(k);
                     patches.push(Some(patch));
                     any_ready = true;
                 } else {
                     missing = true;
-                    patches.push(None);
+                    if !make && let Some(standin) = self.inpaint_get(v4) {
+                        h.u64(v4);
+                        patches.push(Some(standin));
+                        any_ready = true;
+                    } else {
+                        if make {
+                            h.u64(k);
+                        }
+                        patches.push(None);
+                    }
                 }
             } else {
                 spot_keys.push(None);
@@ -705,6 +735,8 @@ impl Session {
             });
             let epoch_at = *self.inpainter.epoch.lock().unwrap_or_else(PoisonError::into_inner);
             let cache_path = self.inpaint_patch_path(key);
+            let v4_key = cache::spot_key_v4(&p, &settings, spot_idx, &tag);
+            let supersedes_path = (v4_key != key).then(|| self.inpaint_patch_path(v4_key)).flatten();
             if !self.inpainter.background {
                 let (dummy_tx, _) = std::sync::mpsc::channel();
                 let job = worker::Job {
@@ -717,6 +749,7 @@ impl Session {
                     settings,
                     prior_ai,
                     cache_path,
+                    supersedes_path,
                     epoch: self.inpainter.epoch.clone(),
                     epoch_at,
                     reply: dummy_tx,
@@ -748,6 +781,7 @@ impl Session {
                 settings,
                 prior_ai,
                 cache_path,
+                supersedes_path,
                 epoch: self.inpainter.epoch.clone(),
                 epoch_at,
                 reply: self.inpainter.results.0.clone(),
@@ -1034,5 +1068,60 @@ mod tests {
         let ready = s.inpaint_schedule_or_run(id, 1).unwrap();
         assert!(!ready);
         assert!(!s.inpainter.in_flight.contains(&k1), "spot 1 must wait for spot 0 instead of running with stale prior_ai");
+    }
+
+    #[test]
+    fn v4_cache_serves_as_preview_standin_until_v5_arrives() {
+        let tmp = TempDir::new("inpaint-v4-standin");
+        let mut s = Session::new();
+        s.inpainter.dir = Some(tmp.path().join("flux2-klein"));
+        s.inpainter.settings_file = Some(tmp.path().join("inpaint-settings.json"));
+        s.open_library(tmp.path().join("lib"), false).unwrap();
+        let id = s.catalog.alloc_photo_id();
+        s.catalog
+            .apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, "test.jpg", "JPEG", 64, 64, "2026-12-10T00:00:00")) })
+            .unwrap();
+        s.selection = Selection::single(id);
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.spots.push(Spot {
+            mode: SpotMode::AiRemove,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 0.05,
+            feather: 25.0,
+            opacity: 100.0,
+            source_offset: None,
+            mask: None,
+        });
+        s.set_develop(id, d, "Add AI Remove spot").unwrap();
+
+        let p = s.catalog.photo(id).unwrap().clone();
+        let tag = s.inpainter.peek_model_tag().into_owned();
+        let k_v4 = super::cache::spot_key_v4(&p, &p.develop, 0, &tag);
+        let k_v5 = super::cache::spot_key(&p, &p.develop, 0, &tag);
+        assert_ne!(k_v4, k_v5);
+
+        let v4_patch = lightcraft_pipeline::spots::AiPatch { rect: [0.0, 0.0, 0.5, 0.5], width: 4, height: 4, data: vec![[0.2, 0.3, 0.4]; 16] };
+        let epoch = std::sync::Arc::new(std::sync::Mutex::new(1u64));
+        let v4_path = s.inpaint_patch_path(k_v4).unwrap();
+        super::cache::write_patch(&v4_path, k_v4, &v4_patch, &epoch, 1).unwrap();
+
+        // Preview/thumbnail path (`make: false`) seamlessly uses the v4 stand-in and matches `inpaint_salt`.
+        let salt_v4 = s.inpaint_salt(&p);
+        assert_ne!(salt_v4, 0);
+        let preview_v4 = s.inpaint_for_render(&p, &p.develop, false).unwrap().expect("v4 stand-in should serve preview");
+        assert_eq!(salt_v4, preview_v4.key());
+
+        // Export (`make: true`) still requires building v5 rather than silently exporting stale v4.
+        assert!(s.inpaint_for_render(&p, &p.develop, true).is_err());
+
+        // Once v5 arrives on disk, both `inpaint_salt` and `inpaint_for_render` switch cleanly to v5.
+        let v5_patch = lightcraft_pipeline::spots::AiPatch { rect: [0.0, 0.0, 0.5, 0.5], width: 4, height: 4, data: vec![[0.25, 0.35, 0.45]; 16] };
+        let v5_path = s.inpaint_patch_path(k_v5).unwrap();
+        super::cache::write_patch(&v5_path, k_v5, &v5_patch, &epoch, 1).unwrap();
+        let salt_v5 = s.inpaint_salt(&p);
+        assert_ne!(salt_v5, salt_v4);
+        let preview_v5 = s.inpaint_for_render(&p, &p.develop, false).unwrap().expect("v5 should replace v4 stand-in");
+        assert_eq!(salt_v5, preview_v5.key());
+        assert!(s.inpaint_for_render(&p, &p.develop, true).unwrap().is_some());
     }
 }

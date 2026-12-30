@@ -46,7 +46,9 @@ fn f16_value(b: u16) -> f32 {
 /// Subfolder inside the library directory holding cached AI removal patches.
 pub const DIR: &str = "inpaint";
 /// Cache algorithm/format version; bump to invalidate cached patches cleanly.
-const VERSION: &str = "ai-inpaint-4";
+const VERSION: &str = "ai-inpaint-5";
+/// Previous cache version kept for read-only stand-in fallback while existing spots upgrade to v5.
+const LEGACY_VERSION_V4: &str = "ai-inpaint-4";
 const MAGIC: &[u8; 8] = b"LCINP1\0\0";
 /// Header length in bytes: magic(8) + key(8) + w(8) + h(8) + rect(32) + body_len(8) + checksum(8).
 const HEADER_LEN: usize = 80;
@@ -60,18 +62,63 @@ const MAX_PATCH_PIXELS: usize = 4096 * 4096;
 pub fn spot_key(p: &Photo, settings: &DevelopSettings, spot_idx: usize, model_tag: &str) -> u64 {
     let mut h = Hasher128::new();
     h.str(VERSION).str(model_tag).str(&crate::media::content_key(p)).u64(crate::media::lens_key(p));
-    // Orientation and lens/perspective warp affect transformed normalized coordinates.
+    // Orientation and lens/perspective warp affect transformed normalized coordinates and gain.
     h.u64(settings.orientation as u64);
     h.str(&serde_json::to_string(&settings.geometry).unwrap_or_default());
-    h.str(&serde_json::to_string(&settings.optics.distortion.to_bits()).unwrap_or_default());
-    h.u64(u64::from(settings.optics.lens_profile));
-    h.u64(u64::from(settings.optics.remove_ca));
+    let optics_on = settings.section_enabled("optics");
+    h.u64(u64::from(optics_on));
+    if optics_on {
+        let o = &settings.optics;
+        h.u64(o.distortion.to_bits());
+        h.u64(o.vignetting.to_bits());
+        h.u64(o.vignetting_midpoint.to_bits());
+        h.u64(u64::from(o.lens_profile));
+        h.u64(o.profile_distortion.to_bits());
+        h.u64(o.profile_vignetting.to_bits());
+        h.u64(u64::from(o.remove_ca));
+        h.u64(o.ca_red.to_bits());
+        h.u64(o.ca_blue.to_bits());
+    }
+    // Pre-WB source decode and local tone stages that feed `inpaint_tap`.
+    h.u64(u64::from(settings.profile.camera_local_tone));
+    if crate::cmd::dcp_profiles::is_dcp_id(&settings.profile.id) || lightcraft_pipeline::looks::is_look_profile(&settings.profile.id) {
+        h.str("decode-profile").str(&settings.profile.id);
+    }
+    if settings.infrared {
+        h.str("infrared");
+    }
+    if settings.removes_hot_pixels() {
+        h.str("hot-pixels");
+    }
+    let denoise_amt = settings.denoise_amount();
+    if denoise_amt > 0.0 {
+        let thousandths = (denoise_amt * 1000.0).round().clamp(1.0, 1000.0) as u64;
+        h.str("ai-denoise").u64(thousandths).str(&serde_json::to_string(&settings.enhance.denoise_model).unwrap_or_default());
+    }
     // Convert Negative runs before `inpaint_tap` and changes the positive image AI Remove sees.
     if lightcraft_pipeline::negative::enabled(settings) {
         h.str("negative").str(&serde_json::to_string(&settings.negative).unwrap_or_default());
     }
     // Preceding spots affect the pixels under `spot_idx`; hash them completely, and hash `spot_idx`
     // with its feather (which sets the outer masked band) but without opacity so opacity stays instant.
+    for (i, sp) in settings.spots.iter().enumerate().take(spot_idx + 1) {
+        hash_spot(&mut h, sp, i < spot_idx);
+    }
+    h.finish().0 as u64 | 1
+}
+
+/// Legacy `ai-inpaint-4` cache key for read-only stand-in lookup and post-upgrade cleanup.
+pub fn spot_key_v4(p: &Photo, settings: &DevelopSettings, spot_idx: usize, model_tag: &str) -> u64 {
+    let mut h = Hasher128::new();
+    h.str(LEGACY_VERSION_V4).str(model_tag).str(&crate::media::content_key(p)).u64(crate::media::lens_key(p));
+    h.u64(settings.orientation as u64);
+    h.str(&serde_json::to_string(&settings.geometry).unwrap_or_default());
+    h.str(&serde_json::to_string(&settings.optics.distortion.to_bits()).unwrap_or_default());
+    h.u64(u64::from(settings.optics.lens_profile));
+    h.u64(u64::from(settings.optics.remove_ca));
+    if lightcraft_pipeline::negative::enabled(settings) {
+        h.str("negative").str(&serde_json::to_string(&settings.negative).unwrap_or_default());
+    }
     for (i, sp) in settings.spots.iter().enumerate().take(spot_idx + 1) {
         hash_spot(&mut h, sp, i < spot_idx);
     }
@@ -266,5 +313,55 @@ mod tests {
 
         neg.negative.exposure = 1.0;
         assert_ne!(super::spot_key(&p, &neg, 0, "tag"), neg_key, "changing Convert Negative parameters must invalidate cached patches");
+    }
+
+    #[test]
+    fn spot_key_tracks_pre_spot_settings_and_ignores_post_spot_edits() {
+        let p = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(2),
+            lightcraft_catalog::Source::Demo { scene: 0 },
+            "raw.dng",
+            "DNG",
+            128,
+            128,
+            "2026-12-30T00:00:00",
+        );
+        let mut ds = lightcraft_develop::DevelopSettings::default();
+        ds.spots.push(lightcraft_develop::Spot {
+            mode: lightcraft_develop::SpotMode::AiRemove,
+            points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+            ..Default::default()
+        });
+        let base = super::spot_key(&p, &ds, 0, "tag");
+        assert_ne!(base, super::spot_key_v4(&p, &ds, 0, "tag"), "v5 key must stay distinct from legacy v4 key");
+
+        // Post-spot edits must keep the cached patch valid for instant interactive sliders.
+        let mut post = ds.clone();
+        post.wb.temp = 7200.0;
+        post.wb.tint = 15.0;
+        post.light.exposure = 1.75;
+        post.light.shadows = 65.0;
+        post.color.saturation = 30.0;
+        post.profile.id = "lc.vivid".into();
+        post.spots[0].opacity = 60.0;
+        assert_eq!(super::spot_key(&p, &post, 0, "tag"), base, "post-spot edits must not invalidate spot_key");
+
+        // Pre-spot settings that alter `inpaint_tap` or RAW decoding must invalidate the key.
+        let mut vig = ds.clone();
+        vig.optics.vignetting = 40.0;
+        assert_ne!(super::spot_key(&p, &vig, 0, "tag"), base, "optics vignetting must invalidate spot_key");
+
+        let mut lt = ds.clone();
+        lt.profile.camera_local_tone = !ds.profile.camera_local_tone;
+        assert_ne!(super::spot_key(&p, &lt, 0, "tag"), base, "camera_local_tone must invalidate spot_key");
+
+        let mut dcp = ds.clone();
+        dcp.profile.id = "dcp:custom-camera".into();
+        assert_ne!(super::spot_key(&p, &dcp, 0, "tag"), base, "DCP camera profile must invalidate spot_key");
+
+        let mut dn = ds.clone();
+        dn.enhance.denoise = 50.0;
+        dn.enhance.denoise_on = Some(true);
+        assert_ne!(super::spot_key(&p, &dn, 0, "tag"), base, "AI Denoise amount must invalidate spot_key");
     }
 }

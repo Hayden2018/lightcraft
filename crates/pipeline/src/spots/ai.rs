@@ -1,21 +1,35 @@
 //! Non-destructive AI object removal (inpainting) pipeline helpers:
-//! - Invertible scene-linear Rec.2020 ↔ sRGB HDR transfer (`CropTransfer`) so the AI inpainting
-//!   model runs on natural `[0, 1]` sRGB without clipping sky/specular highlights `> 1.0`.
+//! - Invertible working-view linear Rec.2020 ↔ sRGB HDR/wide-gamut transfer (`CropTransfer`) so the
+//!   AI inpainting model runs on properly exposed, white-balanced `[0, 1]` sRGB without clipping
+//!   sky/specular highlights `> 1.0` or wide-gamut Rec.2020 chromaticity, then inverts cleanly back
+//!   to pre-WB scene-linear Rec.2020.
+//! - Smooth low-frequency perceptual OkLab harmonization (`harmonize_ai_patch`) that removes
+//!   residual VAE + 4-step FP8 diffusion color/luminance drift without creating textured edge halos.
 //! - Fast resolution-independent compositing (`apply_ai_spot`) of cached pre-WB linear Rec.2020
 //!   patches for both brushed and `SegMask`-backed `SpotMode::AiRemove` spots, keeping post-removal
 //!   WB/exposure/tone/crop/opacity/feather edits instant.
 
 use std::sync::Arc;
 
+use lightcraft_color::perceptual::{oklab_from_2020, oklab_to_2020};
 use lightcraft_color::transfer::{linear_to_srgb, srgb_to_linear};
-use lightcraft_color::{REC2020, SRGB};
+use lightcraft_color::{LUMA_709, Mat3, REC2020, SRGB, luminance_2020};
 use lightcraft_develop::{SegMask, Spot};
 use lightcraft_geom::Point;
-use lightcraft_raster::Rgb32f;
+use lightcraft_raster::blur::gaussian;
+use lightcraft_raster::{Plane, Rgb32f};
 
 use crate::geometry::Frame;
 
-const SHOULDER_KNEE: f32 = 0.85;
+const SHOULDER_KNEE: f32 = 0.75;
+/// Cap inverse shoulder argument so `1 / (1 - t)` stays bounded (at most ~11.5× scale above knee).
+const SHOULDER_MAX_T: f32 = 0.92;
+/// Minimum invertible chroma-compression factor when unmasked Rec.2020 pixels fall outside sRGB
+/// (pure Rec.2020 blue needs ~0.45 and pure Rec.2020 green needs ~0.54).
+const MIN_GAMUT_SCALE: f32 = 0.40;
+/// Safety caps for low-frequency OkLab harmonization shifts (`L` and `a`/`b`).
+const HARMONIZE_MAX_DL: f32 = 0.12;
+const HARMONIZE_MAX_DAB: f32 = 0.06;
 
 /// A cached scene-linear Rec.2020 (pre-WB) AI removal crop patch in transformed normalized photo
 /// coordinates.
@@ -101,83 +115,196 @@ impl Drop for AiSpotsGuard {
     }
 }
 
-/// Invertible per-crop linear Rec.2020 ↔ sRGB `[0, 1]` transfer with optional HDR highlight shoulder.
+/// Invertible per-crop linear Rec.2020 ↔ sRGB `[0, 1]` transfer with working-view WB/exposure
+/// normalization, invertible wide-gamut chroma compression, and ratio-preserving HDR highlight rolloff.
 #[derive(Clone, Copy, Debug)]
 pub struct CropTransfer {
-    /// `None` when the unmasked crop fits in SDR (`<= 1.02`); `Some(scale)` for HDR Reinhard shoulder above `SHOULDER_KNEE`.
+    /// `None` when the working crop fits in SDR (`<= 1.0`); `Some(scale)` for a ratio-preserving
+    /// Reinhard highlight shoulder above `SHOULDER_KNEE`.
     shoulder: Option<f32>,
+    /// Invertible chroma compression factor in `[MIN_GAMUT_SCALE, 1.0]` when unmasked Rec.2020
+    /// colors fall outside sRGB (`min(sRGB) < 0`); `1.0` for in-sRGB crops.
+    gamut_scale: f32,
+    /// Whether the unmasked source crop contains legitimate negative linear values (V19 signed
+    /// shadow noise or measured camera looks).
+    has_negatives: bool,
+    /// Pre-WB linear Rec.2020 → working-view linear Rec.2020 (`ev_gain * wb_fwd`).
+    work_fwd: [[f32; 3]; 3],
+    /// Working-view linear Rec.2020 → pre-WB linear Rec.2020 (`ev_inv * wb_inv`).
+    work_inv: [[f32; 3]; 3],
+    /// Pre-WB linear Rec.2020 → working-view linear sRGB.
     to_srgb: [[f32; 3]; 3],
+    /// Working-view linear sRGB → pre-WB linear Rec.2020.
     to_2020: [[f32; 3]; 3],
 }
 
 impl CropTransfer {
-    /// Measure highlight headroom from unmasked pixels (`mask < 0.5`) of a linear Rec.2020 crop.
+    /// Measure transfer parameters from unmasked pixels (`mask < 0.5`) of a linear Rec.2020 crop
+    /// without external white-balance or exposure normalization.
     pub fn measure(crop: &Rgb32f, mask: &[f32]) -> Self {
-        let to_srgb = REC2020.to_space(&SRGB).to_f32();
-        let to_2020 = SRGB.to_space(&REC2020).to_f32();
-        let mut peaks: Vec<f32> = crop
-            .data
-            .iter()
-            .zip(mask)
-            .filter(|(_, m)| **m < 0.5)
-            .map(|(p, _)| {
-                let s = mul3(&to_srgb, *p);
-                s[0].max(s[1]).max(s[2]).max(0.0)
-            })
-            .filter(|v| v.is_finite())
-            .collect();
+        Self::measure_with_view(crop, mask, None, 0.0)
+    }
+
+    /// Measure an invertible working-view transfer from unmasked pixels (`mask < 0.5`) of a pre-WB
+    /// linear Rec.2020 crop, normalizing into the photo's live white balance (`wb`) and midtone
+    /// exposure (`exposure_ev`) for inference and inverting cleanly back to pre-WB linear Rec.2020
+    /// on decode.
+    pub fn measure_with_view(crop: &Rgb32f, mask: &[f32], wb: Option<[[f32; 3]; 3]>, exposure_ev: f32) -> Self {
+        let (wb_fwd_64, wb_inv_64) = checked_wb_pair(wb);
+        let wb_fwd_32 = wb_fwd_64.to_f32();
+        let user_gain = if exposure_ev.is_finite() { 2f32.powf(exposure_ev.clamp(-4.0, 4.0)) } else { 1.0 };
+
+        let mut lums: Vec<f32> = Vec::new();
+        let mut neg_count = 0usize;
+        let mut total_unmasked = 0usize;
+        for (p, &m) in crop.data.iter().zip(mask) {
+            if m >= 0.5 || !p.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            total_unmasked += 1;
+            if p[0] < -1e-4 || p[1] < -1e-4 || p[2] < -1e-4 {
+                neg_count += 1;
+            }
+            let w = mul3(&wb_fwd_32, *p);
+            let y = luminance_2020(w) * user_gain;
+            if y.is_finite() && y > 1e-4 {
+                lums.push(y);
+            }
+        }
+        let has_negatives = neg_count > 0;
+        let auto_gain = if lums.len() >= 16 {
+            let mid = lums.len() / 2;
+            let (_, med, _) = lums.select_nth_unstable_by(mid, f32::total_cmp);
+            let med_y = *med;
+            if med_y < 0.08 {
+                (0.12 / med_y).clamp(1.0, 3.0)
+            } else if med_y > 0.65 {
+                (0.55 / med_y).clamp(0.35, 1.0)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let ev_gain = f64::from((user_gain * auto_gain).clamp(0.125, 16.0));
+        let ev_inv = 1.0 / ev_gain;
+
+        let work_fwd_64 = Mat3::diag(ev_gain, ev_gain, ev_gain).mul(&wb_fwd_64);
+        let work_inv_64 = wb_inv_64.mul(&Mat3::diag(ev_inv, ev_inv, ev_inv));
+        let to_srgb_64 = REC2020.to_space(&SRGB).mul(&work_fwd_64);
+        let to_2020_64 = work_inv_64.mul(&SRGB.to_space(&REC2020));
+        let to_srgb = to_srgb_64.to_f32();
+        let to_2020 = to_2020_64.to_f32();
+
+        // Measure whether wide-gamut Rec.2020 colors produce negative linear sRGB channels and, if
+        // so, choose one crop-wide invertible chroma-compression factor toward Rec.709 luminance.
+        let mut gamut_reqs: Vec<f32> = Vec::new();
+        for (p, &m) in crop.data.iter().zip(mask) {
+            if m >= 0.5 || !p.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let s = mul3(&to_srgb, *p);
+            let min_c = s[0].min(s[1]).min(s[2]);
+            if min_c < -1e-4 {
+                let y = luma709(s);
+                if y > 1e-3 {
+                    let g = (y / (y - min_c)) * 0.99;
+                    if g.is_finite() {
+                        gamut_reqs.push(g.clamp(MIN_GAMUT_SCALE, 1.0));
+                    }
+                }
+            }
+        }
+        let gamut_scale = if !gamut_reqs.is_empty() && (gamut_reqs.len() * 200 >= total_unmasked.max(1) || gamut_reqs.len() >= 16) {
+            let idx = (gamut_reqs.len() * 5 / 100).min(gamut_reqs.len() - 1);
+            let (_, p05, _) = gamut_reqs.select_nth_unstable_by(idx, f32::total_cmp);
+            p05.clamp(MIN_GAMUT_SCALE, 1.0)
+        } else {
+            1.0
+        };
+
+        // Measure highlight headroom after working-view + gamut fit using max-channel values.
+        let mut peaks: Vec<f32> = Vec::with_capacity(total_unmasked);
+        for (p, &m) in crop.data.iter().zip(mask) {
+            if m >= 0.5 || !p.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let s = compress_gamut_with(mul3(&to_srgb, *p), gamut_scale);
+            let peak = s[0].max(s[1]).max(s[2]).max(0.0);
+            if peak.is_finite() {
+                peaks.push(peak);
+            }
+        }
         let shoulder = if peaks.len() >= 16 {
-            let idx = (peaks.len() * 995 / 1000).min(peaks.len() - 1);
-            let (_, p995, _) = peaks.select_nth_unstable_by(idx, f32::total_cmp);
-            let p995 = *p995;
-            if p995 > 1.02 { Some((p995.min(64.0) - SHOULDER_KNEE).max(0.5)) } else { None }
+            let idx = (peaks.len() * 998 / 1000).min(peaks.len() - 1);
+            let (_, p998, _) = peaks.select_nth_unstable_by(idx, f32::total_cmp);
+            let p998 = *p998;
+            if p998 > 1.0 { Some((p998.min(32.0) - SHOULDER_KNEE).max(0.5)) } else { None }
         } else {
             None
         };
-        Self { shoulder, to_srgb, to_2020 }
+
+        Self { shoulder, gamut_scale, has_negatives, work_fwd: work_fwd_64.to_f32(), work_inv: work_inv_64.to_f32(), to_srgb, to_2020 }
+    }
+
+    /// Map a pre-WB linear Rec.2020 pixel into the working-view linear Rec.2020 frame.
+    #[inline]
+    pub fn to_working(&self, p: [f32; 3]) -> [f32; 3] {
+        mul3(&self.work_fwd, p)
+    }
+
+    /// Map a working-view linear Rec.2020 pixel back to pre-WB linear Rec.2020.
+    #[inline]
+    pub fn from_working(&self, p: [f32; 3]) -> [f32; 3] {
+        mul3(&self.work_inv, p)
     }
 
     #[inline]
-    fn compress(&self, v: f32) -> f32 {
-        let v = v.max(0.0);
+    fn compress_hdr(&self, s: [f32; 3]) -> [f32; 3] {
+        let s = [s[0].max(0.0), s[1].max(0.0), s[2].max(0.0)];
+        let m = s[0].max(s[1]).max(s[2]);
         match self.shoulder {
-            Some(s) if v > SHOULDER_KNEE => {
-                let d = v - SHOULDER_KNEE;
-                SHOULDER_KNEE + (1.0 - SHOULDER_KNEE) * (d / (d + s))
+            Some(scale) if m > SHOULDER_KNEE => {
+                let d = m - SHOULDER_KNEE;
+                let m_out = SHOULDER_KNEE + (1.0 - SHOULDER_KNEE) * (d / (d + scale));
+                let ratio = m_out / m;
+                [s[0] * ratio, s[1] * ratio, s[2] * ratio]
             }
-            _ => v.min(1.0),
+            _ => [s[0].min(1.0), s[1].min(1.0), s[2].min(1.0)],
         }
     }
 
     #[inline]
-    fn expand(&self, y: f32) -> f32 {
-        let y = y.clamp(0.0, 0.999);
+    fn expand_hdr(&self, y: [f32; 3]) -> [f32; 3] {
+        let y = [y[0].clamp(0.0, 1.0), y[1].clamp(0.0, 1.0), y[2].clamp(0.0, 1.0)];
+        let m = y[0].max(y[1]).max(y[2]);
         match self.shoulder {
-            Some(s) if y > SHOULDER_KNEE => {
-                let t = (y - SHOULDER_KNEE) / (1.0 - SHOULDER_KNEE);
-                let denom = (1.0 - t).max(1e-4);
-                SHOULDER_KNEE + s * t / denom
+            Some(scale) if m > SHOULDER_KNEE => {
+                let t = ((m - SHOULDER_KNEE) / (1.0 - SHOULDER_KNEE)).clamp(0.0, SHOULDER_MAX_T);
+                let m_exp = SHOULDER_KNEE + scale * t / (1.0 - t);
+                let ratio = m_exp / m;
+                [y[0] * ratio, y[1] * ratio, y[2] * ratio]
             }
             _ => y,
         }
     }
 
-    /// Encode linear Rec.2020 crop into `[3, H, W]` CHW sRGB `[0, 1]` for AI inpainting.
+    /// Encode pre-WB linear Rec.2020 crop into `[3, H, W]` CHW sRGB `[0, 1]` for AI inpainting.
     pub fn encode_chw(&self, crop: &Rgb32f) -> Vec<f32> {
         let hw = crop.width * crop.height;
         let mut out = vec![0.0f32; 3 * hw];
         let (r_out, rest) = out.split_at_mut(hw);
         let (g_out, b_out) = rest.split_at_mut(hw);
         for (i, p) in crop.data.iter().enumerate() {
-            let lin = mul3(&self.to_srgb, *p);
-            r_out[i] = linear_to_srgb(self.compress(lin[0])).clamp(0.0, 1.0);
-            g_out[i] = linear_to_srgb(self.compress(lin[1])).clamp(0.0, 1.0);
-            b_out[i] = linear_to_srgb(self.compress(lin[2])).clamp(0.0, 1.0);
+            let lin = self.compress_hdr(compress_gamut_with(mul3(&self.to_srgb, *p), self.gamut_scale));
+            r_out[i] = linear_to_srgb(lin[0]).clamp(0.0, 1.0);
+            g_out[i] = linear_to_srgb(lin[1]).clamp(0.0, 1.0);
+            b_out[i] = linear_to_srgb(lin[2]).clamp(0.0, 1.0);
         }
         out
     }
 
-    /// Decode `[3, H, W]` CHW sRGB `[0, 1]` back to scene-linear Rec.2020.
+    /// Decode `[3, H, W]` CHW sRGB `[0, 1]` back to pre-WB scene-linear Rec.2020.
     pub fn decode_chw(&self, rgb_chw: &[f32], width: usize, height: usize) -> Rgb32f {
         let hw = width * height;
         let mut data = vec![[0.0f32; 3]; hw];
@@ -187,17 +314,57 @@ impl CropTransfer {
         let r_in = &rgb_chw[0..hw];
         let g_in = &rgb_chw[hw..2 * hw];
         let b_in = &rgb_chw[2 * hw..3 * hw];
+        let floor = if self.has_negatives { -0.5 } else { 0.0 };
         for i in 0..hw {
-            let lin = [
-                self.expand(srgb_to_linear(r_in[i].clamp(0.0, 1.0))),
-                self.expand(srgb_to_linear(g_in[i].clamp(0.0, 1.0))),
-                self.expand(srgb_to_linear(b_in[i].clamp(0.0, 1.0))),
-            ];
-            let rec = mul3(&self.to_2020, lin);
-            data[i] = [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)];
+            let y = [srgb_to_linear(r_in[i].clamp(0.0, 1.0)), srgb_to_linear(g_in[i].clamp(0.0, 1.0)), srgb_to_linear(b_in[i].clamp(0.0, 1.0))];
+            let s = expand_gamut_with(self.expand_hdr(y), self.gamut_scale);
+            let rec = mul3(&self.to_2020, s);
+            data[i] = [rec[0].max(floor), rec[1].max(floor), rec[2].max(floor)];
         }
         Rgb32f { width, height, data }
     }
+}
+
+fn checked_wb_pair(wb: Option<[[f32; 3]; 3]>) -> (Mat3, Mat3) {
+    let Some(m) = wb else { return (Mat3::IDENTITY, Mat3::IDENTITY) };
+    if !m.iter().flatten().all(|v| v.is_finite()) {
+        return (Mat3::IDENTITY, Mat3::IDENTITY);
+    }
+    let m64 = Mat3(m.map(|r| r.map(f64::from)));
+    if m64.determinant().abs() < 1e-3 {
+        return (Mat3::IDENTITY, Mat3::IDENTITY);
+    }
+    let Some(inv) = m64.inverse() else {
+        return (Mat3::IDENTITY, Mat3::IDENTITY);
+    };
+    if !inv.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 20.0) {
+        return (Mat3::IDENTITY, Mat3::IDENTITY);
+    }
+    (m64, inv)
+}
+
+#[inline]
+fn luma709(c: [f32; 3]) -> f32 {
+    c[0] * LUMA_709[0] + c[1] * LUMA_709[1] + c[2] * LUMA_709[2]
+}
+
+#[inline]
+fn compress_gamut_with(c: [f32; 3], scale: f32) -> [f32; 3] {
+    if scale >= 1.0 {
+        return c;
+    }
+    let y = luma709(c);
+    [y + scale * (c[0] - y), y + scale * (c[1] - y), y + scale * (c[2] - y)]
+}
+
+#[inline]
+fn expand_gamut_with(c: [f32; 3], scale: f32) -> [f32; 3] {
+    if scale >= 1.0 {
+        return c;
+    }
+    let y = luma709(c);
+    let inv = 1.0 / scale;
+    [y + inv * (c[0] - y), y + inv * (c[1] - y), y + inv * (c[2] - y)]
 }
 
 #[inline]
@@ -207,6 +374,209 @@ fn mul3(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
         m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
     ]
+}
+
+/// Remove residual low-frequency VAE + 4-step FP8 diffusion color/luminance drift from a decoded
+/// pre-WB linear Rec.2020 crop using perceptual OkLab measured in the clean dilation band between
+/// `orig_mask` and `model_mask`.
+///
+/// Unlike hard 1-px log-space boundary pinning, this uses a robust median baseline plus an
+/// edge-rejected, widely blurred local residual so textured boundaries stay crisp and halo-free.
+pub fn harmonize_ai_patch(
+    original: &Rgb32f,
+    decoded: &Rgb32f,
+    orig_mask: &[f32],
+    model_mask: &[f32],
+    valid_size: (usize, usize),
+    xfer: &CropTransfer,
+) -> Rgb32f {
+    let (w, h) = (decoded.width, decoded.height);
+    let n = w.saturating_mul(h);
+    if n == 0 || original.width != w || original.height != h || orig_mask.len() != n || model_mask.len() != n {
+        return decoded.clone();
+    }
+    let valid_w = valid_size.0.min(w);
+    let valid_h = valid_size.1.min(h);
+    let orig_hole: Vec<bool> = orig_mask.iter().map(|&m| m >= 0.5).collect();
+    let model_hole: Vec<bool> = model_mask.iter().map(|&m| m >= 0.5).collect();
+    if !model_hole.iter().any(|&b| b) {
+        return decoded.clone();
+    }
+
+    // Prefer the clean dilation ring (`!inner_guard && model_hole`) where `original` holds untouched
+    // background pixels and `decoded` went through both 4-step FP8 diffusion and VAE decode.
+    let inner_guard = dilate_bool_box(&orig_hole, w, h, 2);
+    let mut ring = vec![false; n];
+    let mut ring_count = 0usize;
+    for y in 0..valid_h {
+        let row = y * w;
+        for x in 0..valid_w {
+            let i = row + x;
+            if !inner_guard[i] && model_hole[i] {
+                ring[i] = true;
+                ring_count += 1;
+            }
+        }
+    }
+    if ring_count < 64 {
+        ring.fill(false);
+        ring_count = 0;
+        for y in 0..valid_h {
+            let row = y * w;
+            for x in 0..valid_w {
+                let i = row + x;
+                if !orig_hole[i] && model_hole[i] {
+                    ring[i] = true;
+                    ring_count += 1;
+                }
+            }
+        }
+    }
+    if ring_count < 32 {
+        ring.fill(false);
+        ring_count = 0;
+        for y in 0..valid_h {
+            let row = y * w;
+            for x in 0..valid_w {
+                let i = row + x;
+                if !orig_hole[i] {
+                    ring[i] = true;
+                    ring_count += 1;
+                }
+            }
+        }
+    }
+    if ring_count < 16 {
+        return decoded.clone();
+    }
+
+    let dec_lab: Vec<[f32; 3]> = decoded.data.iter().map(|&p| oklab_from_2020(xfer.to_working(p))).collect();
+    // Flat-top 4th-power outlier weight on absolute perceptual difference: preserves real color
+    // drift up to ~0.06 OkLab symmetrically (including bimodal sky/ground horizons) while strongly
+    // rejecting structural edge/branch mismatches (err > 0.15 -> weight < 0.08).
+    const OUTLIER_SCALE: f32 = 0.085;
+    let inv_scale_sq = 1.0 / (OUTLIER_SCALE * OUTLIER_SCALE);
+    let mut ring_diffs = vec![[0.0f32; 3]; n];
+    let mut wt_data = vec![0.0f32; n];
+    let mut base_sum = [0.0f64; 3];
+    let mut wt_sum = 0.0f64;
+    for i in 0..n {
+        if !ring[i] {
+            continue;
+        }
+        let ol = oklab_from_2020(xfer.to_working(original.data[i]));
+        let dl = dec_lab[i];
+        let d = [ol[0] - dl[0], ol[1] - dl[1], ol[2] - dl[2]];
+        if !d.iter().all(|v| v.is_finite()) {
+            ring[i] = false;
+            continue;
+        }
+        let err_sq = d[0] * d[0] + 4.0 * (d[1] * d[1] + d[2] * d[2]);
+        let ratio_sq = err_sq * inv_scale_sq;
+        let wt = 1.0 / (1.0 + ratio_sq * ratio_sq);
+        ring_diffs[i] = d;
+        wt_data[i] = wt;
+        for c in 0..3 {
+            base_sum[c] += f64::from(d[c]) * f64::from(wt);
+        }
+        wt_sum += f64::from(wt);
+    }
+    if wt_sum < 1.0 {
+        return decoded.clone();
+    }
+    let base = [
+        ((base_sum[0] / wt_sum) as f32).clamp(-HARMONIZE_MAX_DL, HARMONIZE_MAX_DL),
+        ((base_sum[1] / wt_sum) as f32).clamp(-HARMONIZE_MAX_DAB, HARMONIZE_MAX_DAB),
+        ((base_sum[2] / wt_sum) as f32).clamp(-HARMONIZE_MAX_DAB, HARMONIZE_MAX_DAB),
+    ];
+
+    let mut res_data = vec![[0.0f32; 3]; n];
+    for i in 0..n {
+        if !ring[i] {
+            continue;
+        }
+        let wt = wt_data[i];
+        res_data[i] = [(ring_diffs[i][0] - base[0]) * wt, (ring_diffs[i][1] - base[1]) * wt, (ring_diffs[i][2] - base[2]) * wt];
+    }
+
+    let span = bool_bbox_span(&orig_hole, w, h).max(bool_bbox_span(&model_hole, w, h)).max(16);
+    let sigma = (span as f32 * 0.14).clamp(10.0, 36.0);
+    let res_blur = gaussian(&Rgb32f { width: w, height: h, data: res_data }, sigma);
+    let wt_blur = gaussian(&Plane { width: w, height: h, data: wt_data }, sigma);
+    let soft_mask = gaussian(&Plane { width: w, height: h, data: model_hole.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect() }, 4.0);
+
+    const PRIOR_WT: f32 = 0.02;
+    let floor = if xfer.has_negatives { -0.5 } else { 0.0 };
+    let mut out = decoded.data.clone();
+    for i in 0..n {
+        let k = if model_hole[i] { 1.0 } else { soft_mask.data[i].clamp(0.0, 1.0) };
+        if k <= 1e-4 {
+            continue;
+        }
+        let denom = wt_blur.data[i].max(0.0) + PRIOR_WT;
+        let rb = res_blur.data[i];
+        let dl = (base[0] + rb[0] / denom).clamp(-HARMONIZE_MAX_DL, HARMONIZE_MAX_DL);
+        let da = (base[1] + rb[1] / denom).clamp(-HARMONIZE_MAX_DAB, HARMONIZE_MAX_DAB);
+        let db = (base[2] + rb[2] / denom).clamp(-HARMONIZE_MAX_DAB, HARMONIZE_MAX_DAB);
+
+        let lab = dec_lab[i];
+        let l_raw = lab[0] + dl * k;
+        let l_new = if xfer.has_negatives { l_raw } else { l_raw.max(0.0) };
+        let chroma_guard = (l_new.max(0.0) / 0.05).clamp(0.0, 1.0);
+        let lab_fixed = [l_new, lab[1] + da * k * chroma_guard, lab[2] + db * k * chroma_guard];
+        let rec = xfer.from_working(oklab_to_2020(lab_fixed));
+        if rec.iter().all(|v| v.is_finite()) {
+            out[i] = [rec[0].max(floor), rec[1].max(floor), rec[2].max(floor)];
+        }
+    }
+    Rgb32f { width: w, height: h, data: out }
+}
+
+fn bool_bbox_span(mask: &[bool], w: usize, h: usize) -> usize {
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            if mask[row + x] {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if x0 > x1 || y0 > y1 { 0 } else { (x1 - x0 + 1).max(y1 - y0 + 1) }
+}
+
+fn dilate_bool_box(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
+    if r == 0 || w == 0 || h == 0 {
+        return mask.to_vec();
+    }
+    let mut tmp = vec![false; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let a = x.saturating_sub(r);
+            let b = (x + r + 1).min(w);
+            tmp[row + x] = mask[row + a..row + b].iter().any(|&v| v);
+        }
+    }
+    let mut out = vec![false; w * h];
+    for y in 0..h {
+        let a = y.saturating_sub(r);
+        let b = (y + r + 1).min(h);
+        for x in 0..w {
+            let mut hit = false;
+            for yy in a..b {
+                if tmp[yy * w + x] {
+                    hit = true;
+                    break;
+                }
+            }
+            out[y * w + x] = hit;
+        }
+    }
+    out
 }
 
 /// Normalized bounding box `[x0, y0, x1, y1]` of an AI Remove spot in transformed photo space.
@@ -824,5 +1194,147 @@ mod tests {
         );
         assert!(img_signed.get(mid_x, 32)[0] < 0.0, "signed V19 compositing must preserve negative shadow noise in the feather band");
         assert!(img_clamped.get(mid_x, 32)[0] >= 0.0, "clamped compositing must keep non-negative samples");
+    }
+
+    #[test]
+    fn crop_transfer_roundtrips_wide_gamut_hdr_and_working_wb_exposure() {
+        let (w, h) = (32, 32);
+        let wide_green = [0.01f32, 0.72, 0.08];
+        let hdr_warm = [4.5f32, 2.2, 1.1];
+        let crop = Rgb32f::from_fn(w, h, |x, y| {
+            if x >= 26 && y >= 26 {
+                hdr_warm
+            } else if x < 16 {
+                wide_green
+            } else {
+                // Dark underexposed RAW midtone with warm tungsten cast
+                [0.08, 0.04, 0.015]
+            }
+        });
+        let mask = vec![0.0f32; w * h];
+        let wb = [[0.65, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.1]];
+        let xfer = CropTransfer::measure_with_view(&crop, &mask, Some(wb), 1.5);
+        assert!(xfer.gamut_scale < 1.0, "wide-gamut Rec.2020 colors should engage invertible gamut fit");
+        assert!(xfer.shoulder.is_some(), "HDR highlight should engage ratio-preserving shoulder");
+
+        let enc = xfer.encode_chw(&crop);
+        assert!(enc.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        let dec = xfer.decode_chw(&enc, w, h);
+
+        // Wide-gamut color, dark RAW color, and HDR highlight all roundtrip cleanly without clipping or hue drift.
+        for &(x, y, expected, label) in &[
+            (4, 4, wide_green, "wide-gamut Rec.2020"),
+            (20, 10, [0.08, 0.04, 0.015], "underexposed WB-shifted RAW"),
+            (28, 28, hdr_warm, "HDR highlight"),
+        ] {
+            let got = dec.get(x, y);
+            for c in 0..3 {
+                assert!(
+                    (got[c] - expected[c]).abs() < 2e-3 * expected[c].abs().max(1.0),
+                    "{label} channel {c} mismatch: got {got:?}, expected {expected:?}"
+                );
+            }
+        }
+        // Ratio-preserving shoulder keeps exact chromatic ratios on HDR highlights even under small VAE error.
+        let mut perturbed = enc.clone();
+        let idx = 28 * w + 28;
+        let hw = w * h;
+        for ch in 0..3 {
+            perturbed[ch * hw + idx] = (perturbed[ch * hw + idx] + 0.004).min(1.0);
+        }
+        let dec_p = xfer.decode_chw(&perturbed, w, h).get(28, 28);
+        let ratio_orig = hdr_warm[0] / hdr_warm[2];
+        let ratio_pert = dec_p[0] / dec_p[2];
+        assert!((ratio_pert - ratio_orig).abs() / ratio_orig < 0.05, "HDR ratio drifted: {ratio_orig} vs {ratio_pert}");
+    }
+
+    #[test]
+    fn harmonize_ai_patch_removes_color_drift_without_edge_halos() {
+        use lightcraft_color::perceptual::{oklab_from_2020, oklab_to_2020};
+        let (w, h) = (128, 128);
+        let sky = [0.14f32, 0.28, 0.58];
+        let orig = Rgb32f::filled(w, h, sky);
+        let mut orig_mask = vec![0.0f32; w * h];
+        let mut model_mask = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - 64.0).hypot(y as f32 - 64.0)) as usize;
+                if d <= 20 {
+                    orig_mask[y * w + x] = 1.0;
+                }
+                if d <= 36 {
+                    model_mask[y * w + x] = 1.0;
+                }
+            }
+        }
+        // Simulate typical FLUX.2 + VAE drift (+0.035 L, -0.02 a, +0.025 b in OkLab) inside model_mask,
+        // plus a sharp high-contrast shifted branch outlier on one side of the dilation ring.
+        let sky_lab = oklab_from_2020(sky);
+        let drifted = oklab_to_2020([sky_lab[0] + 0.035, sky_lab[1] - 0.02, sky_lab[2] + 0.025]);
+        let mut decoded = orig.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if model_mask[i] >= 0.5 {
+                    decoded.data[i] = drifted;
+                }
+                // Contrasting branch outlier on a small arc of the dilation ring
+                if (92..=96).contains(&x) && (56..72).contains(&y) {
+                    decoded.data[i] = [0.01, 0.01, 0.01];
+                }
+            }
+        }
+        let xfer = CropTransfer::measure(&orig, &model_mask);
+        let fixed = super::harmonize_ai_patch(&orig, &decoded, &orig_mask, &model_mask, (w, h), &xfer);
+
+        // Center of mask should recover true sky color closely.
+        let center_err = (0..3).map(|c| (fixed.get(64, 64)[c] - sky[c]).abs()).fold(0.0f32, f32::max);
+        let raw_err = (0..3).map(|c| (drifted[c] - sky[c]).abs()).fold(0.0f32, f32::max);
+        assert!(center_err < raw_err * 0.15, "harmonization did not eliminate drift: raw={raw_err}, fixed={center_err}");
+        // Side adjacent to the contrasting outlier must not pull a dark/bright streak halo inward.
+        let near_outlier_err = (0..3).map(|c| (fixed.get(82, 64)[c] - sky[c]).abs()).fold(0.0f32, f32::max);
+        assert!(near_outlier_err < raw_err * 0.25, "contrasting outlier created an edge halo: {near_outlier_err}");
+    }
+
+    #[test]
+    fn harmonize_ai_patch_tracks_spatial_gradient_drift() {
+        use lightcraft_color::perceptual::{oklab_from_2020, oklab_to_2020};
+        let (w, h) = (128, 128);
+        let sky = [0.16f32, 0.30, 0.60];
+        let grass = [0.12f32, 0.30, 0.08];
+        let orig = Rgb32f::from_fn(w, h, |_, y| if y < 64 { sky } else { grass });
+        let mut orig_mask = vec![0.0f32; w * h];
+        let mut model_mask = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - 64.0).hypot(y as f32 - 64.0)) as usize;
+                if d <= 20 {
+                    orig_mask[y * w + x] = 1.0;
+                }
+                if d <= 36 {
+                    model_mask[y * w + x] = 1.0;
+                }
+            }
+        }
+        // Opposite shifts on top half (warmer/brighter) vs bottom half (cooler/darker).
+        let mut decoded = orig.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if model_mask[i] >= 0.5 {
+                    let lab = oklab_from_2020(orig.data[i]);
+                    let shift = if y < 64 { [0.03, 0.015, 0.02] } else { [-0.03, -0.015, -0.02] };
+                    decoded.data[i] = oklab_to_2020([lab[0] + shift[0], lab[1] + shift[1], lab[2] + shift[2]]);
+                }
+            }
+        }
+        let xfer = CropTransfer::measure(&orig, &model_mask);
+        let fixed = super::harmonize_ai_patch(&orig, &decoded, &orig_mask, &model_mask, (w, h), &xfer);
+        let top_raw = (0..3).map(|c| (decoded.get(64, 48)[c] - sky[c]).abs()).fold(0.0f32, f32::max);
+        let top_fix = (0..3).map(|c| (fixed.get(64, 48)[c] - sky[c]).abs()).fold(0.0f32, f32::max);
+        let bot_raw = (0..3).map(|c| (decoded.get(64, 80)[c] - grass[c]).abs()).fold(0.0f32, f32::max);
+        let bot_fix = (0..3).map(|c| (fixed.get(64, 80)[c] - grass[c]).abs()).fold(0.0f32, f32::max);
+        assert!(top_fix < top_raw * 0.4, "top zone drift not reduced: {top_raw} -> {top_fix}");
+        assert!(bot_fix < bot_raw * 0.4, "bottom zone drift not reduced: {bot_raw} -> {bot_fix}");
     }
 }
